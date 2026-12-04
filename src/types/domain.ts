@@ -29,6 +29,8 @@ export interface Product {
   aisle?: string;
   department?: string;
   isSponsored: boolean;
+  isMarketplace?: boolean;
+  sellerName?: string;
   available: boolean;
   isFavourite?: boolean;
   favouriteRank?: number;
@@ -114,6 +116,7 @@ export interface CapturedOp {
 
 export interface ShimSettings {
   hideSponsored: boolean;
+  hideMarketplace: boolean;
   hideHiddenItems: boolean;
   hideOutOfStock: boolean;
   clubcardOnly: boolean;
@@ -130,6 +133,7 @@ export interface ShimSettings {
 
 export const DEFAULT_SETTINGS: ShimSettings = {
   hideSponsored: true,
+  hideMarketplace: true,
   hideHiddenItems: true,
   hideOutOfStock: false,
   clubcardOnly: false,

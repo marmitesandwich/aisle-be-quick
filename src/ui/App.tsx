@@ -181,7 +181,9 @@ export function App({ initialToggleRegister }: AppProps) {
   const [sortMode, setSortMode] = useState<SortMode>(DEFAULT_SETTINGS.defaultSort);
   const [aisleFilter, setAisleFilter] = useState<string>('ALL');
   const [hideSponsored, setHideSponsored] = useState<boolean>(DEFAULT_SETTINGS.hideSponsored);
+  const [hideMarketplace, setHideMarketplace] = useState<boolean>(DEFAULT_SETTINGS.hideMarketplace);
   const [hideHidden, setHideHidden] = useState<boolean>(DEFAULT_SETTINGS.hideHiddenItems);
+  const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
   const [hideOutOfStock, setHideOutOfStock] = useState<boolean>(DEFAULT_SETTINGS.hideOutOfStock);
   const [clubcardOnly, setClubcardOnly] = useState<boolean>(DEFAULT_SETTINGS.clubcardOnly);
   const [density, setDensity] = useState<'table' | 'grid'>(DEFAULT_SETTINGS.density);
@@ -349,6 +351,7 @@ export function App({ initialToggleRegister }: AppProps) {
       setSettings(storedSettings);
       setSortMode(storedSettings.defaultSort);
       setHideSponsored(storedSettings.hideSponsored);
+      setHideMarketplace(storedSettings.hideMarketplace);
       setHideHidden(storedSettings.hideHiddenItems);
       setHideOutOfStock(storedSettings.hideOutOfStock);
       setClubcardOnly(storedSettings.clubcardOnly);
@@ -443,6 +446,7 @@ export function App({ initialToggleRegister }: AppProps) {
     return filterAndSortProducts(baseList, {
       query: activeTab === 'search' || activeTab === 'favourites' ? searchQuery : '',
       hideSponsored,
+      hideMarketplace,
       hideHiddenItems: hideHidden,
       hideOutOfStock,
       clubcardOnly,
@@ -460,6 +464,7 @@ export function App({ initialToggleRegister }: AppProps) {
     products,
     searchQuery,
     hideSponsored,
+    hideMarketplace,
     hideHidden,
     hideOutOfStock,
     clubcardOnly,
@@ -473,13 +478,16 @@ export function App({ initialToggleRegister }: AppProps) {
   // Actions
   const handleRunLiveSearch = async (
     queryOverride?: string,
-    opts?: { silent?: boolean }
-  ) => {
+    opts?: { silent?: boolean; manageStatus?: boolean }
+  ): Promise<number | null> => {
     const q = (queryOverride ?? searchQuery).trim();
-    if (!q || !bridgeRef.current || !dbRef.current) return;
+    if (!q || !bridgeRef.current || !dbRef.current) return null;
     const key = normalizeSearchKey(q);
     const seq = ++searchSeqRef.current;
     setLiveLoading(true);
+    if (!opts?.silent && opts?.manageStatus !== false) {
+      setRefreshStatus(`Searching live Tesco for "${q}"…`);
+    }
     try {
       const res = await bridgeRef.current.call<{
         products: Product[];
@@ -487,7 +495,7 @@ export function App({ initialToggleRegister }: AppProps) {
         source: string;
       }>('REPLAY_SEARCH', { query: q, page: 1, count: 48 });
 
-      if (seq !== searchSeqRef.current) return;
+      if (seq !== searchSeqRef.current) return null;
       const found = res.products ?? [];
       setLiveResults({ key, products: found });
       updateCacheMeta((prev) => recordQueryTimestamp(prev, q));
@@ -504,22 +512,32 @@ export function App({ initialToggleRegister }: AppProps) {
       if (!opts?.silent) {
         showToast(`Loaded ${found.length} live results (${res.source}).`);
       }
+      return found.length;
     } catch (err) {
       if (!opts?.silent) {
         showToast(`Live search failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return null;
     } finally {
       if (seq === searchSeqRef.current) {
         setLiveLoading(false);
       }
+      if (!opts?.silent && opts?.manageStatus !== false) {
+        setRefreshStatus(null);
+      }
     }
   };
 
-  const handleSyncFavourites = async (opts?: { silent?: boolean }) => {
-    if (!bridgeRef.current || !dbRef.current || syncingFavouritesRef.current) return;
+  const handleSyncFavourites = async (opts?: { silent?: boolean; manageStatus?: boolean }): Promise<number | null> => {
+    if (!bridgeRef.current || !dbRef.current || syncingFavouritesRef.current) return null;
     syncingFavouritesRef.current = true;
     lastAutoFavAttemptRef.current = Date.now();
-    if (!opts?.silent) setLiveLoading(true);
+    if (!opts?.silent) {
+      setLiveLoading(true);
+      if (opts?.manageStatus !== false) {
+        setRefreshStatus('Syncing favourites & purchase dates from Tesco…');
+      }
+    }
     try {
       const res = await bridgeRef.current.call<{
         products: Product[];
@@ -543,20 +561,30 @@ export function App({ initialToggleRegister }: AppProps) {
       if (res.trolley) {
         applyTrolleyUpdate(res.trolley);
       }
+      return favs.length;
     } catch (err) {
       if (!opts?.silent) {
         showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return null;
     } finally {
       syncingFavouritesRef.current = false;
-      if (!opts?.silent) setLiveLoading(false);
+      if (!opts?.silent) {
+        setLiveLoading(false);
+        if (opts?.manageStatus !== false) {
+          setRefreshStatus(null);
+        }
+      }
     }
   };
 
-  const handleRefreshTrolley = async (opts?: { silent?: boolean }) => {
-    if (!bridgeRef.current || !dbRef.current || syncingTrolleyRef.current) return;
+  const handleRefreshTrolley = async (opts?: { silent?: boolean; manageStatus?: boolean }): Promise<number | null> => {
+    if (!bridgeRef.current || !dbRef.current || syncingTrolleyRef.current) return null;
     syncingTrolleyRef.current = true;
     lastAutoTrolleyAttemptRef.current = Date.now();
+    if (!opts?.silent && opts?.manageStatus !== false) {
+      setRefreshStatus('Reading live trolley from Tesco…');
+    }
     try {
       const res = await bridgeRef.current.call<{
         trolley: TrolleyState | null;
@@ -568,31 +596,52 @@ export function App({ initialToggleRegister }: AppProps) {
         if (!opts?.silent) {
           showToast(`Synced trolley (${res.trolley.totalCount} items).`);
         }
+        return res.trolley.totalCount;
       } else if (!opts?.silent) {
         showToast('Could not read trolley from page — visit /groceries/en-GB/trolley once to calibrate.');
       }
+      return null;
     } catch (err) {
       if (!opts?.silent) {
         showToast(`Trolley refresh failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return null;
     } finally {
       syncingTrolleyRef.current = false;
+      if (!opts?.silent && opts?.manageStatus !== false) {
+        setRefreshStatus(null);
+      }
     }
   };
 
   const handleRefreshAll = async () => {
+    const trimmedQuery = searchQuery.trim();
+    const hasSearch = trimmedQuery.length >= 2;
+    const totalSteps = hasSearch ? 3 : 2;
+    const summaryParts: string[] = [];
+
     setLiveLoading(true);
     try {
-      const tasks: Promise<unknown>[] = [
-        handleRefreshTrolley({ silent: true }),
-        handleSyncFavourites({ silent: true }),
-      ];
-      if (searchQuery.trim().length >= 2) {
-        tasks.push(handleRunLiveSearch(searchQuery, { silent: true }));
+      setRefreshStatus(`Step 1/${totalSteps}: Reading live trolley from Tesco…`);
+      const trolleyCount = await handleRefreshTrolley({ silent: true, manageStatus: false });
+      summaryParts.push(trolleyCount !== null ? `Trolley: ${trolleyCount} items` : 'Trolley: skipped');
+
+      setRefreshStatus(`Step 2/${totalSteps}: Syncing favourites & purchase dates…`);
+      const favCount = await handleSyncFavourites({ silent: true, manageStatus: false });
+      summaryParts.push(favCount !== null ? `Favourites: ${favCount} items` : 'Favourites: skipped');
+
+      if (hasSearch) {
+        setRefreshStatus(`Step 3/3: Updating live search for "${trimmedQuery}"…`);
+        const searchCount = await handleRunLiveSearch(trimmedQuery, {
+          silent: true,
+          manageStatus: false,
+        });
+        summaryParts.push(searchCount !== null ? `Search: ${searchCount} results` : 'Search: skipped');
       }
-      await Promise.all(tasks);
-      showToast('Refreshed trolley, favourites, and active search.');
+
+      showToast(`Refresh complete — ${summaryParts.join(' · ')}`);
     } finally {
+      setRefreshStatus(null);
       setLiveLoading(false);
     }
   };
@@ -983,6 +1032,8 @@ export function App({ initialToggleRegister }: AppProps) {
     if (!dbRef.current) return;
     const next = { ...settings, ...patch };
     setSettings(next);
+    if (patch.hideSponsored !== undefined) setHideSponsored(patch.hideSponsored);
+    if (patch.hideMarketplace !== undefined) setHideMarketplace(patch.hideMarketplace);
     if (patch.queueDelayMs !== undefined && queueRef.current) {
       queueRef.current.setDelayMs(patch.queueDelayMs);
     }
@@ -1232,6 +1283,13 @@ export function App({ initialToggleRegister }: AppProps) {
         </button>
       </header>
 
+      {refreshStatus && (
+        <div className="tfs-refresh-bar" role="status" aria-live="polite">
+          <span>⏳</span>
+          <span>{refreshStatus}</span>
+        </div>
+      )}
+
       <div className="tfs-body">
         <main className="tfs-main">
           {(activeTab === 'search' || activeTab === 'favourites') && (
@@ -1269,6 +1327,19 @@ export function App({ initialToggleRegister }: AppProps) {
                 onClick={() => setHideSponsored((v) => !v)}
               >
                 {hideSponsored ? '✓ ' : ''}Hide Sponsored
+              </button>
+
+              <button
+                type="button"
+                className={`tfs-chip ${hideMarketplace ? 'active' : ''}`}
+                onClick={() => {
+                  const next = !hideMarketplace;
+                  setHideMarketplace(next);
+                  void handleUpdateSettings({ hideMarketplace: next });
+                }}
+                title="Hide third-party Tesco Marketplace items (MPProduct)"
+              >
+                {hideMarketplace ? '✓ ' : ''}Hide Marketplace
               </button>
 
               <button

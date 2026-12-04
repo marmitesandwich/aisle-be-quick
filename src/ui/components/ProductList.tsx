@@ -118,6 +118,11 @@ export function ProductList({
                     {p.aisle && <span>{p.aisle}</span>}
                     {p.isSponsored && <span className="tfs-pill tfs-pill-sponsored">Sponsored</span>}
                     {!p.available && <span className="tfs-pill tfs-pill-oos">Out of stock</span>}
+                    {p.isMarketplace && (
+                      <span className="tfs-pill tfs-pill-mp">
+                        Marketplace{p.sellerName ? `: ${p.sellerName}` : ''}
+                      </span>
+                    )}
                     {p.meta?.note && <span className="tfs-pill tfs-pill-note">Note</span>}
                     {Date.now() - p.lastSeenAt > 86_400_000 && (
                       <span className="tfs-pill tfs-pill-sponsored">Cached {formatTimeAgo(p.lastSeenAt)}</span>
@@ -232,6 +237,11 @@ export function ProductList({
                         {p.isFavourite && <span>★ Fav</span>}
                         {p.isSponsored && <span className="tfs-pill tfs-pill-sponsored">Sponsored</span>}
                         {!p.available && <span className="tfs-pill tfs-pill-oos">Out of stock</span>}
+                        {p.isMarketplace && (
+                          <span className="tfs-pill tfs-pill-mp">
+                            Marketplace{p.sellerName ? `: ${p.sellerName}` : ''}
+                          </span>
+                        )}
                         {p.meta?.hidden && <span className="tfs-pill tfs-pill-sponsored">Hidden</span>}
                         {Date.now() - p.lastSeenAt > 86_400_000 && (
                           <span className="tfs-pill tfs-pill-sponsored">Cached {formatTimeAgo(p.lastSeenAt)}</span>

@@ -11,6 +11,7 @@ export interface EnrichedProduct extends Product {
 export interface FilterSortOptions {
   query?: string;
   hideSponsored?: boolean;
+  hideMarketplace?: boolean;
   hideHiddenItems?: boolean;
   hideOutOfStock?: boolean;
   clubcardOnly?: boolean;
@@ -50,6 +51,7 @@ export function filterAndSortProducts(
 
   for (const p of products) {
     if (opts.hideSponsored && p.isSponsored) continue;
+    if (opts.hideMarketplace && p.isMarketplace) continue;
     if (opts.hideOutOfStock && !p.available) continue;
     if (opts.favouritesOnly && !p.isFavourite) continue;
     if (opts.clubcardOnly && p.clubcardPrice === null) continue;

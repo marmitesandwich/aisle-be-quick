@@ -86,6 +86,7 @@ export function scrapeCurrentPageDom(doc: Document, urlStr: string): {
         imageUrl: img,
         productUrl: href.startsWith('http') ? href : `https://www.tesco.com${href}`,
         isSponsored: /sponsored/i.test(cardText),
+        isMarketplace: /marketplace|sold by/i.test(cardText),
         available: !/out of stock|currently unavailable/i.test(cardText),
         isFavourite: isFavouritesPage ? true : undefined,
         favouriteRank: isFavouritesPage ? idx + 1 : undefined,

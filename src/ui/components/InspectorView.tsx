@@ -147,6 +147,16 @@ export function InspectorView({
             />
             Hide sponsored items by default
           </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={settings.hideMarketplace}
+              onChange={(e) =>
+                onUpdateSettings({ hideMarketplace: (e.target as HTMLInputElement).checked })
+              }
+            />
+            Hide Marketplace items by default
+          </label>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', marginBottom: '10px' }}>

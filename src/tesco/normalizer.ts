@@ -168,6 +168,33 @@ function detectSponsored(node: AnyObj): boolean {
   return false;
 }
 
+function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?: string } {
+  const typename = str(node.__typename ?? node.typename);
+  const productType = str(node.productType)?.toLowerCase() ?? '';
+
+  let sellerObj: AnyObj | null = isRecord(node.seller) ? node.seller : null;
+  if (!sellerObj && isRecord(node.sellers) && Array.isArray(node.sellers.results)) {
+    for (const res of node.sellers.results) {
+      if (isRecord(res) && isRecord(res.seller)) {
+        sellerObj = res.seller;
+        break;
+      }
+    }
+  }
+
+  const sellerName = sellerObj
+    ? str(sellerObj.name ?? sellerObj.partnerName ?? sellerObj.businessName)
+    : undefined;
+  const hasSeller = Boolean(sellerObj && (str(sellerObj.id) || sellerName));
+
+  const isMarketplace =
+    typename === 'MPProduct' ||
+    productType.includes('marketplace') ||
+    hasSeller;
+
+  return { isMarketplace, sellerName };
+}
+
 function pickImageUrl(node: AnyObj): string | undefined {
   const direct = str(node.defaultImageUrl ?? node.imageUrl ?? node.image ?? node.thumbnailUrl);
   if (direct) return direct;
@@ -218,7 +245,17 @@ function toProduct(
   const id = tpnc ?? str(node.id) ?? tpnb;
   if (!title || !id) return null;
 
-  const priceObj = isRecord(node.price) ? node.price : isRecord(node.prices) ? node.prices : null;
+  const mpSellerNode =
+    isRecord(node.sellers) && Array.isArray(node.sellers.results) && isRecord(node.sellers.results[0])
+      ? node.sellers.results[0]
+      : null;
+  const priceObj = isRecord(node.price)
+    ? node.price
+    : isRecord(node.prices)
+      ? node.prices
+      : mpSellerNode && isRecord(mpSellerNode.price)
+        ? mpSellerNode.price
+        : null;
   const regularPrice =
     parsePrice(priceObj ? (priceObj.price ?? priceObj.actual ?? priceObj.regular ?? priceObj.value) : node.price) ??
     parsePrice(node.regularPrice ?? node.currentPrice);
@@ -235,7 +272,9 @@ function toProduct(
   let clubcardOfferText = str(node.clubcardOfferText);
 
   if (clubcardPrice === null) {
-    const fromPromos = extractClubcardFromPromotions(node.promotions ?? node.offers);
+    const fromPromos = extractClubcardFromPromotions(
+      node.promotions ?? node.offers ?? mpSellerNode?.promotions
+    );
     clubcardPrice = fromPromos.clubcardPrice;
     clubcardOfferText = clubcardOfferText ?? fromPromos.clubcardOfferText;
   }
@@ -269,6 +308,11 @@ function toProduct(
     }
   }
 
+  const mpRaw = detectMarketplace(raw);
+  const mpNode = detectMarketplace(node);
+  const isMarketplace = mpRaw.isMarketplace || mpNode.isMarketplace;
+  const sellerName = mpNode.sellerName ?? mpRaw.sellerName;
+
   return {
     id,
     tpnb,
@@ -285,6 +329,8 @@ function toProduct(
     aisle: str(node.aisleName ?? node.aisle),
     department: str(node.superDepartmentName ?? node.departmentName ?? node.department),
     isSponsored: detectSponsored(raw) || detectSponsored(node),
+    isMarketplace,
+    sellerName,
     available,
     isFavourite: context?.isFavourites
       ? true
@@ -766,6 +812,7 @@ export function extractFromHtmlDocument(
             imageUrl: img,
             productUrl: href.startsWith('http') ? href : `https://www.tesco.com${href}`,
             isSponsored: /sponsored/i.test(cardText),
+            isMarketplace: /marketplace|sold by/i.test(cardText),
             available: !/out of stock|currently unavailable/i.test(cardText),
             isFavourite: context?.isFavourites ? true : undefined,
             favouriteRank: context?.isFavourites ? idx + 1 : undefined,

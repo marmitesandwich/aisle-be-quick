@@ -568,4 +568,55 @@ describe('payload extraction', () => {
       { id: 'list-1', name: 'My List', productIds: ['305987407'] },
     ]);
   });
+
+  it('detects MPProduct marketplace items and sellerName while marking ProductType as non-marketplace', () => {
+    const payload = {
+      data: {
+        search: {
+          results: [
+            {
+              node: {
+                __typename: 'MPProduct',
+                id: '900111222',
+                tpnc: '900111222',
+                title: 'Air Fryer 5L',
+                seller: { id: 'seller-1', name: 'Third Party Co' },
+                sellers: {
+                  results: [
+                    {
+                      price: { actual: 49.99, unitPrice: 49.99, unitOfMeasure: 'each' },
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              node: {
+                __typename: 'ProductType',
+                id: '254656543',
+                tpnc: '254656543',
+                title: 'Tesco Whole Milk 2.272L',
+                seller: null,
+                price: { actual: 1.65 },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const products = extractProductsFromPayload(payload);
+    expect(products).toHaveLength(2);
+    expect(products[0]).toMatchObject({
+      id: '900111222',
+      isMarketplace: true,
+      sellerName: 'Third Party Co',
+      price: 49.99,
+    });
+    expect(products[1]).toMatchObject({
+      id: '254656543',
+      isMarketplace: false,
+      sellerName: undefined,
+    });
+  });
 });

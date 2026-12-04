@@ -105,4 +105,28 @@ describe('product filtering and sorting', () => {
     expect(res[0].priceDelta).toBe(-0.5);
     expect(res.find((p) => p.id === '4')).toBeUndefined();
   });
+
+  it('filters out marketplace items when hideMarketplace is true', () => {
+    const withMp: Product[] = [
+      ...sampleProducts,
+      {
+        id: '5',
+        title: 'Marketplace Coffee Grinder',
+        price: 29.99,
+        clubcardPrice: null,
+        unitPrice: null,
+        isSponsored: false,
+        isMarketplace: true,
+        sellerName: 'Third Party Co',
+        available: true,
+        lastSeenAt: 1000,
+      },
+    ];
+
+    const hidden = filterAndSortProducts(withMp, { hideMarketplace: true });
+    expect(hidden.find((p) => p.id === '5')).toBeUndefined();
+
+    const shown = filterAndSortProducts(withMp, { hideMarketplace: false });
+    expect(shown.find((p) => p.id === '5')).toBeDefined();
+  });
 });

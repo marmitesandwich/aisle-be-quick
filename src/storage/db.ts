@@ -195,6 +195,8 @@ export class ShimDatabase {
         aisle: item.aisle ?? prev?.aisle,
         department: item.department ?? prev?.department,
         isSponsored: prev ? prev.isSponsored && item.isSponsored : item.isSponsored,
+        isMarketplace: item.isMarketplace ?? prev?.isMarketplace,
+        sellerName: item.sellerName ?? prev?.sellerName,
         isFavourite: opts?.markFavourite ? true : item.isFavourite ?? prev?.isFavourite,
         favouriteRank: item.favouriteRank ?? prev?.favouriteRank,
         lastPurchasedAt:
