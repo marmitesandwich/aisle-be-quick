@@ -1,3 +1,4 @@
+import { classifyOperation } from '../tesco/normalizer';
 import {
   DEFAULT_SETTINGS,
   EMPTY_TROLLEY,
@@ -283,15 +284,26 @@ export class ShimDatabase {
 
   async getTrolley(): Promise<TrolleyState> {
     await this.init();
-    if (!this.db) {
-      return (this.memKv.get('trolley') as TrolleyState | undefined) ?? EMPTY_TROLLEY;
+    const raw = !this.db
+      ? ((this.memKv.get('trolley') as TrolleyState | undefined) ?? EMPTY_TROLLEY)
+      : ((
+          await this.withStore<{ key: string; value: TrolleyState }>(
+            STORES.KV,
+            'readonly',
+            (s) => s.get('trolley')
+          )
+        )?.value ?? EMPTY_TROLLEY);
+
+    const entries = Object.entries(raw.items ?? {});
+    if (
+      entries.length > 0 &&
+      entries.every(
+        ([k, v]) => /^00\d{10,}$/.test(k) && /^Item 00\d{10,}$/.test(v.title)
+      )
+    ) {
+      return EMPTY_TROLLEY;
     }
-    const row = await this.withStore<{ key: string; value: TrolleyState }>(
-      STORES.KV,
-      'readonly',
-      (s) => s.get('trolley')
-    );
-    return row?.value ?? EMPTY_TROLLEY;
+    return raw;
   }
 
   async saveTrolley(trolley: TrolleyState): Promise<void> {
@@ -331,7 +343,32 @@ export class ShimDatabase {
     const ops = this.db
       ? await this.getAllFromStore<CapturedOp>(STORES.CAPTURED_OPS)
       : Array.from(this.memOps.values());
-    return ops.sort((a, b) => b.capturedAt - a.capturedAt);
+
+    const cleaned: CapturedOp[] = [];
+    for (const op of ops) {
+      const lowerUrl = (op.url ?? '').toLowerCase();
+      if (
+        lowerUrl.includes('/groceries/discover') ||
+        lowerUrl.includes('groceries-route=prefetch')
+      ) {
+        continue;
+      }
+      const reclassified = classifyOperation(op.url, op.method, op.bodyText);
+      const safeHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(op.headers ?? {})) {
+        const lower = k.toLowerCase();
+        if (lower === 'authorization' || lower === 'x-apikey' || lower === 'x-api-key') continue;
+        safeHeaders[k] = v;
+      }
+      cleaned.push({
+        ...op,
+        role: reclassified.role,
+        operationName: reclassified.operationName ?? op.operationName,
+        headers: safeHeaders,
+      });
+    }
+
+    return cleaned.sort((a, b) => b.capturedAt - a.capturedAt);
   }
 
   async saveCapturedOp(op: CapturedOp): Promise<CapturedOp[]> {

@@ -113,11 +113,17 @@ export function extractClubcardFromPromotions(promotions: unknown): {
   }
   for (const promo of promotions) {
     if (!isRecord(promo)) continue;
-    const offerText = str(promo.offerText ?? promo.description ?? promo.label ?? promo.name);
+    const offerText = str(
+      promo.offerText ?? promo.headline ?? promo.description ?? promo.label ?? promo.name
+    );
     const promoType = str(promo.promotionType ?? promo.type ?? promo.mechanic)?.toLowerCase() ?? '';
+    const hasClubcardAttr =
+      Array.isArray(promo.attributes) &&
+      promo.attributes.some((a) => typeof a === 'string' && /clubcard/i.test(a));
     const isClubcard =
       promo.isClubcard === true ||
       promo.clubcard === true ||
+      hasClubcardAttr ||
       promoType.includes('clubcard') ||
       (offerText !== undefined && /clubcard/i.test(offerText));
 
@@ -165,7 +171,12 @@ function pickImageUrl(node: AnyObj): string | undefined {
     if (isRecord(first)) return str(first.url ?? first.src ?? first.default);
   }
   if (isRecord(node.media)) {
-    return str(node.media.defaultImage ?? node.media.url);
+    const defImg = node.media.defaultImage;
+    if (isRecord(defImg)) {
+      const nested = str(defImg.url ?? defImg.src);
+      if (nested) return nested;
+    }
+    return str(defImg ?? node.media.url);
   }
   return undefined;
 }
@@ -347,7 +358,10 @@ export function computeTrolleyTotals(items: Record<string, TrolleyItem>, syncedA
     totalCount += item.qty;
     const reg = item.price ?? item.clubcardPrice ?? 0;
     const eff = item.clubcardPrice ?? item.price ?? 0;
-    subtotal += eff * item.qty;
+    subtotal +=
+      item.lineCost !== null && item.lineCost !== undefined
+        ? item.lineCost
+        : eff * item.qty;
     if (item.price !== null && item.clubcardPrice !== null && item.price > item.clubcardPrice) {
       clubcardSavings += (reg - eff) * item.qty;
     }
@@ -368,79 +382,162 @@ export function computeTrolleyTotals(items: Record<string, TrolleyItem>, syncedA
 export function extractTrolleyFromPayload(payload: unknown): TrolleyState | null {
   const visited = new Set<unknown>();
   const now = Date.now();
-  let foundBasketNode: AnyObj | null = null;
+  const candidates: AnyObj[] = [];
 
-  function findBasket(node: unknown, depth: number) {
-    if (depth > 14 || foundBasketNode || !node || typeof node !== 'object') return;
+  function collectBaskets(node: unknown, depth: number) {
+    if (depth > 16 || !node || typeof node !== 'object') return;
     if (visited.has(node)) return;
     visited.add(node);
 
     if (Array.isArray(node)) {
-      for (const item of node) findBasket(item, depth + 1);
+      for (const item of node) collectBaskets(item, depth + 1);
       return;
     }
 
     const obj = node as AnyObj;
     const basketCandidate = obj.basket ?? obj.trolley ?? obj.cart;
-    if (isRecord(basketCandidate) && Array.isArray(basketCandidate.items)) {
-      foundBasketNode = basketCandidate;
-      return;
+    if (
+      isRecord(basketCandidate) &&
+      (Array.isArray(basketCandidate.splitView) || Array.isArray(basketCandidate.items))
+    ) {
+      candidates.push(basketCandidate);
     }
 
     if (
+      Array.isArray(obj.splitView) &&
+      obj.splitView.some((sv) => isRecord(sv) && Array.isArray(sv.items))
+    ) {
+      candidates.push(obj);
+    } else if (
       Array.isArray(obj.items) &&
       (obj.totalPrice !== undefined ||
+        obj.guidePrice !== undefined ||
         obj.basketId !== undefined ||
         obj.trolleyId !== undefined ||
         obj.items.some((it) => isRecord(it) && (it.quantity !== undefined || it.qty !== undefined)))
     ) {
-      foundBasketNode = obj;
-      return;
+      candidates.push(obj);
     }
 
     for (const key of Object.keys(obj)) {
       if (key === 'query' || key === 'extensions') continue;
-      findBasket(obj[key], depth + 1);
+      collectBaskets(obj[key], depth + 1);
     }
   }
 
-  findBasket(payload, 0);
-  if (!foundBasketNode) return null;
+  collectBaskets(payload, 0);
+  if (candidates.length === 0) return null;
 
-  const basket = foundBasketNode as AnyObj;
-  const rawItems = Array.isArray(basket.items) ? basket.items : [];
+  function scoreBasketSource(source: AnyObj): {
+    score: number;
+    rawItems: unknown[];
+    totalPrice: number | null;
+    discountsTotal: number | null;
+  } {
+    const rawItems = Array.isArray(source.items) ? source.items : [];
+    let score = rawItems.length;
+    for (const entry of rawItems) {
+      if (!isRecord(entry)) continue;
+      const prod = isRecord(entry.product) ? entry.product : entry;
+      if (str(prod.title ?? prod.name ?? prod.productName)) score += 10;
+      if (parsePrice(isRecord(prod.price) ? prod.price.actual ?? prod.price.price : prod.price) !== null) {
+        score += 5;
+      }
+    }
+    const totalPrice = parsePrice(source.totalPrice ?? source.guidePrice);
+    if (totalPrice !== null) score += 3;
+    const discountsTotal = isRecord(source.discounts) ? parsePrice(source.discounts.total) : null;
+    return { score, rawItems, totalPrice, discountsTotal };
+  }
+
+  let best: ReturnType<typeof scoreBasketSource> | null = null;
+  for (const basket of candidates) {
+    if (Array.isArray(basket.splitView)) {
+      const splitItems: unknown[] = [];
+      let splitTotalSum = 0;
+      let hasSplitTotal = false;
+      let splitDiscountSum = 0;
+      let hasSplitDiscount = false;
+
+      for (const sv of basket.splitView) {
+        if (!isRecord(sv) || !Array.isArray(sv.items)) continue;
+        splitItems.push(...sv.items);
+        const svTotal = parsePrice(sv.totalPrice ?? sv.guidePrice);
+        if (svTotal !== null) {
+          splitTotalSum += svTotal;
+          hasSplitTotal = true;
+        }
+        const svDisc = isRecord(sv.discounts) ? parsePrice(sv.discounts.total) : null;
+        if (svDisc !== null) {
+          splitDiscountSum += svDisc;
+          hasSplitDiscount = true;
+        }
+      }
+
+      if (splitItems.length > 0) {
+        const basketTotal = parsePrice(basket.totalPrice ?? basket.guidePrice);
+        const basketDisc = isRecord(basket.discounts) ? parsePrice(basket.discounts.total) : null;
+        const scored = scoreBasketSource({
+          items: splitItems,
+          totalPrice: basketTotal ?? (hasSplitTotal ? roundMoney(splitTotalSum) : null),
+          discounts: {
+            total: basketDisc ?? (hasSplitDiscount ? roundMoney(splitDiscountSum) : null),
+          },
+        });
+        if (!best || scored.score > best.score) best = scored;
+      }
+    }
+    if (Array.isArray(basket.items)) {
+      const scored = scoreBasketSource(basket);
+      if (!best || scored.score > best.score) best = scored;
+    }
+  }
+
+  if (!best) return null;
+
   const items: Record<string, TrolleyItem> = {};
 
-  for (const entry of rawItems) {
+  for (const entry of best.rawItems) {
     if (!isRecord(entry)) continue;
     const qtyRaw = entry.quantity ?? entry.qty ?? entry.count;
     const qty = typeof qtyRaw === 'number' ? qtyRaw : Number(qtyRaw);
     if (!Number.isFinite(qty) || qty <= 0) continue;
 
-    const prodNode = isRecord(entry.product) ? entry.product : entry;
-    const product = toProduct(prodNode, now);
-    const id = product?.id ?? str(entry.productId ?? entry.tpnc ?? entry.id ?? entry.tpnb);
+    const prodObj = isRecord(entry.product) ? entry.product : null;
+    const product = prodObj ? toProduct(prodObj, now) : toProduct(entry, now);
+    const id =
+      (prodObj ? str(prodObj.tpnc ?? prodObj.id ?? prodObj.tpnb) : undefined) ??
+      product?.id ??
+      str(entry.productId ?? entry.tpnc ?? entry.id ?? entry.tpnb);
     if (!id) continue;
 
-    const price = product?.price ?? parsePrice(entry.price ?? entry.cost);
+    const costTotal = parsePrice(entry.cost);
+    const perItemFromCost = costTotal !== null ? roundMoney(costTotal / qty) : null;
+    const price = product?.price ?? parsePrice(entry.price) ?? perItemFromCost;
     const clubcardPrice = product?.clubcardPrice ?? parsePrice(entry.clubcardPrice);
     const title = product?.title ?? str(entry.title ?? entry.name) ?? `Item ${id}`;
 
     items[id] = {
       productId: id,
-      tpnb: product?.tpnb ?? str(entry.tpnb),
-      tpnc: product?.tpnc ?? str(entry.tpnc) ?? id,
+      tpnb: product?.tpnb ?? str(prodObj?.tpnb ?? entry.tpnb),
+      tpnc: product?.tpnc ?? str(prodObj?.tpnc ?? entry.tpnc) ?? id,
       qty,
       title,
       price,
       clubcardPrice,
-      imageUrl: product?.imageUrl ?? pickImageUrl(entry),
+      lineCost: costTotal,
+      imageUrl: product?.imageUrl ?? pickImageUrl(prodObj ?? entry),
       unitPrice: product?.unitPrice,
       unitOfMeasure: product?.unitOfMeasure,
     };
   }
 
-  return computeTrolleyTotals(items, now);
+  const computed = computeTrolleyTotals(items, now);
+  return {
+    ...computed,
+    subtotal: best.totalPrice ?? computed.subtotal,
+    clubcardSavings: best.discountsTotal ?? computed.clubcardSavings,
+  };
 }
 
 /**
@@ -453,23 +550,75 @@ export function classifyOperation(
   responseData?: unknown
 ): { role: OpRole; operationName?: string } {
   const lowerUrl = url.toLowerCase();
+
+  if (
+    lowerUrl.includes('/groceries/discover') ||
+    lowerUrl.includes('groceries-route=prefetch') ||
+    /\.(js|css|svg|png|jpg|webp|woff2?)(\?|$)/i.test(lowerUrl)
+  ) {
+    return { role: 'unknown' };
+  }
+
   let operationName: string | undefined;
 
   if (bodyText) {
     try {
       const parsed = JSON.parse(bodyText);
-      const first = Array.isArray(parsed) ? parsed[0] : parsed;
-      if (isRecord(first) && typeof first.operationName === 'string') {
-        operationName = first.operationName;
+      const ops = (Array.isArray(parsed) ? parsed : [parsed]).filter(isRecord);
+      if (ops.length > 0) {
+        const firstOpName = str(ops[0].operationName);
+        operationName = firstOpName;
+
+        // 1. Basket mutation in batch (strictly check mutation keyword or mutation op name)
+        for (const op of ops) {
+          const opName = str(op.operationName) ?? '';
+          const query = str(op.query) ?? '';
+          const isGqlMutation =
+            /^\s*mutation\b/i.test(query) ||
+            /^(update|add|remove|delete|change|set|amend)/i.test(opName);
+          if (isGqlMutation && /(basket|trolley|cart)/i.test(`${opName} ${query}`)) {
+            return { role: 'basket_mutate', operationName: opName || firstOpName };
+          }
+        }
+
+        // 2. Basket query (ignore pure Analytics* queries)
+        for (const op of ops) {
+          const opName = str(op.operationName) ?? '';
+          if (/^analytics/i.test(opName)) continue;
+          if (/^(get|fetch|load|view)?(basket|trolley|cart)/i.test(opName)) {
+            return { role: 'basket_get', operationName: opName };
+          }
+        }
+
+        // 3. Favourites / usuals query
+        for (const op of ops) {
+          const opName = str(op.operationName) ?? '';
+          if (/favou?rite|usual|buy.?again|previously.?bought|my.?list/i.test(opName)) {
+            return { role: 'favourites', operationName: opName };
+          }
+        }
+
+        // 4. Search / PLP / category query
+        for (const op of ops) {
+          const opName = str(op.operationName) ?? '';
+          if (/search|productlist|category|browse|taxonomy|plp/i.test(opName)) {
+            return { role: 'search', operationName: opName };
+          }
+        }
+
+        // If all operations in the GraphQL request are analytics-only, treat as unknown
+        if (ops.every((op) => /^analytics/i.test(str(op.operationName) ?? ''))) {
+          return { role: 'unknown', operationName: firstOpName };
+        }
       }
     } catch {
-      // non-JSON body
+      // non-JSON body — fall through to REST/URL classification
     }
   }
 
   const combined = `${lowerUrl} ${(operationName ?? '').toLowerCase()} ${(bodyText ?? '').toLowerCase()}`;
 
-  const isMutation =
+  const isRestMutation =
     method.toUpperCase() !== 'GET' &&
     (/(add|update|change|remove|delete|mutate|set)(?:.*)(basket|trolley|cart|item)/i.test(combined) ||
       /(basket|trolley|cart).*(add|update|change|remove|quantity|newvalue)/i.test(combined) ||
@@ -477,7 +626,7 @@ export function classifyOperation(
       combined.includes('addtobasket') ||
       combined.includes('changequantity'));
 
-  if (isMutation) {
+  if (isRestMutation) {
     return { role: 'basket_mutate', operationName };
   }
 

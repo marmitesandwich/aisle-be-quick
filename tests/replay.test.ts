@@ -109,4 +109,91 @@ describe('request replay', () => {
     expect(safe.bodyText).not.toContain('paul@example.com');
     expect(safe.bodyText).not.toContain('SW1A 1AA');
   });
+
+  it('replays live batched UpdateBasket + GetBasket, drops Analytics, and redacts customer-uuid', () => {
+    const op: CapturedOp = {
+      id: 'op-live',
+      role: 'basket_mutate',
+      operationName: 'UpdateBasket',
+      url: 'https://xapi.tesco.com/',
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'customer-uuid': '00000000-0000-4000-8000-000000000001',
+        traceid: '00000000-0000-4000-8000-000000000002:00000000-0000-4000-8000-000000000003',
+      },
+      bodyText: JSON.stringify([
+        {
+          operationName: 'UpdateBasket',
+          variables: {
+            orderId: 'trn:tesco:order:v3:r2:uuid:00000000-0000-4000-8000-000000000004',
+            items: [
+              {
+                adjustment: false,
+                id: '254638565',
+                newValue: 7,
+                newUnitChoice: 'pcs',
+                substitutionOption: 'FindSuitableAlternative',
+              },
+            ],
+          },
+          query: 'mutation UpdateBasket($items: [BasketLineItemInputType], $orderId: ID) { basket(items: $items, orderId: $orderId) { id } }',
+        },
+        {
+          operationName: 'AnalyticsSellerIds',
+          variables: {},
+          query: 'query AnalyticsSellerIds { basket { id } }',
+        },
+        {
+          operationName: 'GetBasket',
+          variables: { isClothingCCPEnabled: false },
+          query: 'query GetBasket($isClothingCCPEnabled: Boolean!) { basket { id } }',
+        },
+      ]),
+      status: 200,
+      capturedAt: 1000,
+      productCount: 32,
+      trolleyCount: 81,
+    };
+
+    const replayed = buildReplayedRequest(
+      op,
+      { productId: '999888', quantity: 3 },
+      {
+        authorization: 'Bearer fresh-jwt',
+        'x-apikey': 'fresh-key',
+      }
+    );
+
+    expect(replayed).not.toBeNull();
+    expect(replayed?.headers.authorization).toBe('Bearer fresh-jwt');
+    expect(replayed?.headers['x-apikey']).toBe('fresh-key');
+    expect(replayed?.headers['customer-uuid']).toBe('00000000-0000-4000-8000-000000000001');
+    expect(replayed?.headers.traceid).toMatch(/^00000000-0000-4000-8000-000000000002:/);
+    expect(replayed?.headers.traceid).not.toBe(op.headers.traceid);
+
+    const parsedBody = JSON.parse(replayed!.body!);
+    expect(parsedBody).toHaveLength(2);
+    expect(parsedBody.map((x: { operationName: string }) => x.operationName)).toEqual([
+      'UpdateBasket',
+      'GetBasket',
+    ]);
+    expect(parsedBody[0].variables).toEqual({
+      orderId: 'trn:tesco:order:v3:r2:uuid:00000000-0000-4000-8000-000000000004',
+      items: [
+        {
+          adjustment: false,
+          id: '999888',
+          newValue: 3,
+          newUnitChoice: 'pcs',
+          substitutionOption: 'FindSuitableAlternative',
+        },
+      ],
+    });
+    expect(parsedBody[1].variables).toEqual({ isClothingCCPEnabled: false });
+
+    const safe = redactCapturedOp(op);
+    expect(safe.headers['customer-uuid']).toBe('[REDACTED]');
+  });
 });

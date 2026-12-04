@@ -30,11 +30,41 @@ interface AppProps {
   initialToggleRegister: (fn: () => void) => void;
 }
 
+function enrichTrolleyWithCatalog(
+  incoming: TrolleyState,
+  prev: TrolleyState,
+  catalog: Map<string, Product>
+): TrolleyState {
+  const nextItems: Record<string, TrolleyItem> = {};
+  for (const [id, item] of Object.entries(incoming.items)) {
+    const prod = catalog.get(id);
+    const prevItem = prev.items[id];
+    const isFallbackTitle = /^Item \d+$/.test(item.title);
+    const prevValidTitle =
+      prevItem && !/^Item \d+$/.test(prevItem.title) ? prevItem.title : undefined;
+
+    nextItems[id] = {
+      ...item,
+      title: isFallbackTitle ? (prod?.title ?? prevValidTitle ?? item.title) : item.title,
+      price: item.price ?? prod?.price ?? prevItem?.price ?? null,
+      clubcardPrice: item.clubcardPrice ?? prod?.clubcardPrice ?? prevItem?.clubcardPrice ?? null,
+      imageUrl: item.imageUrl ?? prod?.imageUrl ?? prevItem?.imageUrl,
+      unitPrice: item.unitPrice ?? prod?.unitPrice ?? prevItem?.unitPrice,
+      unitOfMeasure: item.unitOfMeasure ?? prod?.unitOfMeasure ?? prevItem?.unitOfMeasure,
+    };
+  }
+  return {
+    ...incoming,
+    items: nextItems,
+  };
+}
+
 export function App({ initialToggleRegister }: AppProps) {
   const dbRef = useRef<ShimDatabase | null>(null);
   const bridgeRef = useRef<TapBridge | null>(null);
   const queueRef = useRef<TrolleyMutationQueue | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const productsByIdRef = useRef<Map<string, Product>>(new Map());
 
   const [isOpen, setIsOpen] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
@@ -49,6 +79,20 @@ export function App({ initialToggleRegister }: AppProps) {
   const [itemMetaMap, setItemMetaMap] = useState<Map<string, ItemMeta>>(new Map());
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [trolley, setTrolley] = useState<TrolleyState>(EMPTY_TROLLEY);
+
+  const applyTrolleyUpdate = (
+    incoming: TrolleyState,
+    catalogOverride?: Map<string, Product>
+  ) => {
+    const catalog = catalogOverride ?? productsByIdRef.current;
+    setTrolley((prev) => {
+      const enriched = enrichTrolleyWithCatalog(incoming, prev, catalog);
+      if (dbRef.current) {
+        void dbRef.current.saveTrolley(enriched);
+      }
+      return enriched;
+    });
+  };
   const [capturedOps, setCapturedOps] = useState<CapturedOp[]>([]);
   const [settings, setSettings] = useState<ShimSettings>(DEFAULT_SETTINGS);
   const [queueState, setQueueState] = useState<QueueStateSnapshot>({
@@ -106,9 +150,6 @@ export function App({ initialToggleRegister }: AppProps) {
             quantity: item.targetQty,
             oldQuantity: item.previousQty,
           });
-          if (res.trolley) {
-            void db.saveTrolley(res.trolley);
-          }
           return {
             ok: res.ok,
             needsCalibration: res.needsCalibration,
@@ -125,7 +166,7 @@ export function App({ initialToggleRegister }: AppProps) {
       {
         delayMs: DEFAULT_SETTINGS.queueDelayMs,
         onTrolleyUpdate: (nextTrolley) => {
-          setTrolley(nextTrolley);
+          applyTrolleyUpdate(nextTrolley);
         },
       }
     );
@@ -136,17 +177,19 @@ export function App({ initialToggleRegister }: AppProps) {
       const nextOps = await db.saveCapturedOp(payload.op);
       setCapturedOps(nextOps);
 
+      let latestCatalog: Map<string, Product> | undefined;
       if (payload.products.length > 0) {
         const res = await db.upsertProducts(payload.products, {
           markFavourite: payload.isFavourites,
         });
+        latestCatalog = new Map(res.products.map((p) => [p.id, p]));
+        productsByIdRef.current = latestCatalog;
         setProducts(res.products);
         setPriceHistoryMap(res.priceHistoryMap);
       }
 
       if (payload.trolley) {
-        await db.saveTrolley(payload.trolley);
-        setTrolley(payload.trolley);
+        applyTrolleyUpdate(payload.trolley, latestCatalog);
       }
 
       if (payload.op.role === 'basket_mutate') {
@@ -180,11 +223,13 @@ export function App({ initialToggleRegister }: AppProps) {
         db.getSettings(),
       ]);
 
+      const bootCatalog = new Map(storedProducts.map((p) => [p.id, p]));
+      productsByIdRef.current = bootCatalog;
       setProducts(storedProducts);
       setPriceHistoryMap(storedHistory);
       setItemMetaMap(storedMeta);
       setLists(storedLists);
-      setTrolley(storedTrolley);
+      applyTrolleyUpdate(storedTrolley, bootCatalog);
       setCapturedOps(storedOps);
       setSettings(storedSettings);
       setSortMode(storedSettings.defaultSort);
@@ -201,16 +246,18 @@ export function App({ initialToggleRegister }: AppProps) {
 
       // Harvest initial page DOM immediately
       const scraped = scrapeCurrentPageDom(document, window.location.href);
+      let latestCatalog = bootCatalog;
       if (scraped.products.length > 0) {
         const updated = await db.upsertProducts(scraped.products, {
           markFavourite: scraped.isFavouritesPage,
         });
+        latestCatalog = new Map(updated.products.map((p) => [p.id, p]));
+        productsByIdRef.current = latestCatalog;
         setProducts(updated.products);
         setPriceHistoryMap(updated.priceHistoryMap);
       }
       if (scraped.trolley) {
-        await db.saveTrolley(scraped.trolley);
-        setTrolley(scraped.trolley);
+        applyTrolleyUpdate(scraped.trolley, latestCatalog);
       }
 
       // Seed MAIN tap with persisted op templates & flush buffered captures
@@ -227,7 +274,11 @@ export function App({ initialToggleRegister }: AppProps) {
     };
   }, []);
 
-  const productsById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const productsById = useMemo(() => {
+    const map = new Map(products.map((p) => [p.id, p]));
+    productsByIdRef.current = map;
+    return map;
+  }, [products]);
 
   const availableAisles = useMemo(() => {
     const set = new Set<string>();
@@ -296,12 +347,13 @@ export function App({ initialToggleRegister }: AppProps) {
       setLiveResults(found);
       if (found.length > 0) {
         const updated = await dbRef.current.upsertProducts(found);
+        const nextCat = new Map(updated.products.map((p) => [p.id, p]));
+        productsByIdRef.current = nextCat;
         setProducts(updated.products);
         setPriceHistoryMap(updated.priceHistoryMap);
       }
       if (res.trolley) {
-        await dbRef.current.saveTrolley(res.trolley);
-        setTrolley(res.trolley);
+        applyTrolleyUpdate(res.trolley);
       }
       showToast(`Loaded ${found.length} live results (${res.source}).`);
     } catch (err) {
@@ -323,6 +375,8 @@ export function App({ initialToggleRegister }: AppProps) {
       const favs = res.products ?? [];
       if (favs.length > 0) {
         const updated = await dbRef.current.upsertProducts(favs, { markFavourite: true });
+        const nextCat = new Map(updated.products.map((p) => [p.id, p]));
+        productsByIdRef.current = nextCat;
         setProducts(updated.products);
         setPriceHistoryMap(updated.priceHistoryMap);
         showToast(`Synced ${favs.length} favourites/usuals.`);
@@ -330,8 +384,7 @@ export function App({ initialToggleRegister }: AppProps) {
         showToast('No favourites returned — open your Tesco Favourites page once while logged in.');
       }
       if (res.trolley) {
-        await dbRef.current.saveTrolley(res.trolley);
-        setTrolley(res.trolley);
+        applyTrolleyUpdate(res.trolley);
       }
     } catch (err) {
       showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -348,8 +401,7 @@ export function App({ initialToggleRegister }: AppProps) {
         products?: Product[];
       }>('GET_TROLLEY');
       if (res.trolley) {
-        await dbRef.current.saveTrolley(res.trolley);
-        setTrolley(res.trolley);
+        applyTrolleyUpdate(res.trolley);
         showToast(`Synced trolley (${res.trolley.totalCount} items).`);
       } else {
         showToast('Could not read trolley from page — visit /groceries/en-GB/trolley once to calibrate.');
@@ -393,6 +445,7 @@ export function App({ initialToggleRegister }: AppProps) {
         title: item.title,
         price: item.price,
         clubcardPrice: item.clubcardPrice,
+        lineCost: null,
         imageUrl: item.imageUrl,
         unitPrice: item.unitPrice,
         unitOfMeasure: item.unitOfMeasure,

@@ -180,4 +180,160 @@ describe('payload extraction', () => {
       ).role
     ).toBe('basket_get');
   });
+
+  it('classifies live xapi.tesco.com GetBasket, batched UpdateBasket, and ignores discover prefetch', () => {
+    // 1. GetBasket query mentioning quantity/newValue fields inside GraphQL string must still be basket_get
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/',
+        'POST',
+        JSON.stringify([
+          {
+            operationName: 'GetBasket',
+            variables: { isClothingCCPEnabled: false },
+            query: 'query GetBasket { basket { items { id quantity originalQuantity } } }',
+          },
+        ])
+      )
+    ).toEqual({ role: 'basket_get', operationName: 'GetBasket' });
+
+    // 2. Batched [UpdateBasket, AnalyticsSellerIds, GetBasket] must be basket_mutate
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/',
+        'POST',
+        JSON.stringify([
+          {
+            operationName: 'UpdateBasket',
+            variables: { items: [{ id: '254638565', newValue: 7 }] },
+            query: 'mutation UpdateBasket($items: [BasketLineItemInputType]) { basket(items: $items) { id } }',
+          },
+          {
+            operationName: 'AnalyticsSellerIds',
+            variables: {},
+            query: 'query AnalyticsSellerIds { basket { id } }',
+          },
+          {
+            operationName: 'GetBasket',
+            variables: {},
+            query: 'query GetBasket { basket { id } }',
+          },
+        ])
+      )
+    ).toEqual({ role: 'basket_mutate', operationName: 'UpdateBasket' });
+
+    // 3. /groceries/discover prefetch must be ignored as unknown
+    expect(
+      classifyOperation(
+        '/groceries/discover?mfe%5B%5D=mfe-favourites&groceries-route=prefetch',
+        'GET'
+      ).role
+    ).toBe('unknown');
+  });
+
+  it('prefers rich GetBasket splitView over sparse UpdateBasket and parses Tesco promotions/media', () => {
+    const batchedResponse = [
+      {
+        data: {
+          basket: {
+            id: 'trn:tesco:order:1',
+            splitView: [
+              {
+                items: [
+                  {
+                    id: '00267730000000',
+                    quantity: 7,
+                    cost: 0.84,
+                    product: { id: '254638565' },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { data: { basket: { id: 'trn:tesco:order:1' } } },
+      {
+        data: {
+          basket: {
+            id: 'trn:tesco:order:1',
+            totalPrice: 171.64,
+            discounts: { total: 19.12 },
+            splitView: [
+              {
+                totalPrice: 171.64,
+                discounts: { total: 19.12 },
+                items: [
+                  {
+                    id: '00267730000000',
+                    quantity: 7,
+                    cost: 0.84,
+                    product: {
+                      id: '254638565',
+                      tpnb: '050111111',
+                      title: 'Tesco Loose Banana',
+                      media: {
+                        defaultImage: { url: 'https://digitalcontent.api.tesco.com/banana.jpg' },
+                      },
+                      price: { actual: 0.14, unitPrice: 0.14, unitOfMeasure: 'each' },
+                      promotions: [
+                        {
+                          headline: '12p Clubcard Price',
+                          attributes: ['CLUBCARD_PRICING'],
+                          price: { beforeDiscount: 0.14, afterDiscount: 0.12 },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    ];
+
+    const trolley = extractTrolleyFromPayload(batchedResponse);
+    expect(trolley).not.toBeNull();
+    expect(trolley?.subtotal).toBe(171.64);
+    expect(trolley?.clubcardSavings).toBe(19.12);
+    expect(trolley?.items['254638565']).toMatchObject({
+      productId: '254638565',
+      qty: 7,
+      title: 'Tesco Loose Banana',
+      price: 0.14,
+      clubcardPrice: 0.12,
+      imageUrl: 'https://digitalcontent.api.tesco.com/banana.jpg',
+    });
+    expect(trolley?.items['00267730000000']).toBeUndefined();
+  });
+
+  it('computes per-item price from cost/quantity when UpdateBasket response has no product.price', () => {
+    const sparseResponse = {
+      data: {
+        basket: {
+          splitView: [
+            {
+              items: [
+                {
+                  id: '00267730000000',
+                  quantity: 7,
+                  cost: 0.84,
+                  product: { id: '254638565' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const trolley = extractTrolleyFromPayload(sparseResponse);
+    expect(trolley).not.toBeNull();
+    expect(trolley?.items['254638565']).toMatchObject({
+      productId: '254638565',
+      qty: 7,
+      price: 0.12,
+    });
+  });
 });

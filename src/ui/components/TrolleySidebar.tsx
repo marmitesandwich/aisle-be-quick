@@ -98,7 +98,7 @@ export function TrolleySidebar({
         ) : (
           items.map((item) => {
             const unitEff = item.clubcardPrice ?? item.price;
-            const lineTotal = unitEff !== null ? unitEff * item.qty : null;
+            const lineTotal = item.lineCost ?? (unitEff !== null ? unitEff * item.qty : null);
             return (
               <div key={item.productId} className="tfs-trolley-item">
                 <div style={{ minWidth: 0, flex: 1 }}>

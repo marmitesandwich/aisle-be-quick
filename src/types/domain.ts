@@ -78,6 +78,7 @@ export interface TrolleyItem {
   title: string;
   price: number | null;
   clubcardPrice: number | null;
+  lineCost?: number | null;
   imageUrl?: string;
   unitPrice?: number | null;
   unitOfMeasure?: string;

@@ -27,6 +27,7 @@ const SENSITIVE_HEADER_PATTERNS = [
   /^x-auth/i,
   /^x-session/i,
   /^x-api-?key$/i,
+  /^customer-uuid$/i,
 ];
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -135,14 +136,50 @@ export function buildReplayedRequest(
       mergedHeaders[lower] = v;
     }
   }
+  if (mergedHeaders.traceid && mergedHeaders.traceid.includes(':')) {
+    const [prefix] = mergedHeaders.traceid.split(':');
+    const spanId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+    mergedHeaders.traceid = `${prefix}:${spanId}`;
+  }
 
   let nextBody = op.bodyText;
   if (op.bodyText) {
     try {
       const parsed = JSON.parse(op.bodyText);
       const cloned = deepClone(parsed);
-      const applyToNode = (node: unknown) => {
+
+      const patchSingleOp = (node: unknown) => {
         if (!isRecord(node)) return;
+        if (op.role === 'basket_mutate') {
+          const opName = typeof node.operationName === 'string' ? node.operationName : '';
+          const query = typeof node.query === 'string' ? node.query : '';
+          const isMutationOp =
+            /^\s*mutation\b/i.test(query) ||
+            /^(update|add|remove|delete|change|set|amend)/i.test(opName);
+          if (query && !isMutationOp) {
+            return;
+          }
+          if (isRecord(node.variables) && Array.isArray(node.variables.items) && overrides.productId !== undefined) {
+            const nextItem = isRecord(node.variables.items[0])
+              ? deepClone(node.variables.items[0])
+              : {};
+            patchVariablesObject(nextItem, overrides);
+            if (opName === 'UpdateBasket' || 'adjustment' in nextItem) {
+              nextItem.adjustment = false;
+              nextItem.id = overrides.productId;
+              nextItem.newValue = overrides.quantity ?? 0;
+              if (!('newUnitChoice' in nextItem)) {
+                nextItem.newUnitChoice = 'pcs';
+              }
+            }
+            node.variables.items = [nextItem];
+            return;
+          }
+        }
+
         if (isRecord(node.variables)) {
           patchVariablesObject(node.variables, overrides);
         } else {
@@ -151,11 +188,23 @@ export function buildReplayedRequest(
       };
 
       if (Array.isArray(cloned)) {
-        cloned.forEach(applyToNode);
+        const filtered =
+          op.role === 'basket_mutate'
+            ? cloned.filter(
+                (entry) =>
+                  !(
+                    isRecord(entry) &&
+                    typeof entry.operationName === 'string' &&
+                    /^analytics/i.test(entry.operationName)
+                  )
+              )
+            : cloned;
+        filtered.forEach(patchSingleOp);
+        nextBody = JSON.stringify(filtered);
       } else {
-        applyToNode(cloned);
+        patchSingleOp(cloned);
+        nextBody = JSON.stringify(cloned);
       }
-      nextBody = JSON.stringify(cloned);
     } catch {
       // Non-JSON body kept as-is
     }

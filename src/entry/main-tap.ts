@@ -28,18 +28,74 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
   let opSeq = 0;
 
   const HEADER_WHITELIST = new Set([
+    'authorization',
     'x-csrf-token',
     'csrf-token',
     'x-apikey',
     'x-api-key',
+    'customer-uuid',
+    'accept-language',
+    'language',
+    'region',
+    'trkid',
+    'traceid',
     'apollographql-client-name',
     'apollographql-client-version',
     'x-requested-with',
     'accept',
     'content-type',
-    'language',
-    'region',
   ]);
+
+  function stripSecretHeaders(headers: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      if (lower === 'authorization' || lower === 'x-apikey' || lower === 'x-api-key') {
+        continue;
+      }
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function extractStandaloneGetBasketOp(
+    url: string,
+    method: string,
+    safeHeaders: Record<string, string>,
+    bodyText: string | undefined,
+    status: number
+  ): CapturedOp | null {
+    if (!bodyText) return null;
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (!Array.isArray(parsed)) return null;
+      const getBasketEntry = parsed.find(
+        (entry) =>
+          typeof entry === 'object' &&
+          entry !== null &&
+          typeof (entry as Record<string, unknown>).operationName === 'string' &&
+          /^(get|fetch|load|view)?(basket|trolley|cart)$/i.test(
+            String((entry as Record<string, unknown>).operationName)
+          )
+      );
+      if (!getBasketEntry) return null;
+      return {
+        id: `op-${Date.now()}-${++opSeq}`,
+        role: 'basket_get',
+        operationName: String((getBasketEntry as Record<string, unknown>).operationName),
+        url,
+        method: method.toUpperCase(),
+        headers: safeHeaders,
+        bodyText: JSON.stringify([getBasketEntry]),
+        status,
+        capturedAt: Date.now(),
+        productCount: 0,
+        trolleyCount: 0,
+      };
+    } catch {
+      return null;
+    }
+  }
 
   function recordHeaders(headers: Record<string, string>) {
     for (const [k, v] of Object.entries(headers)) {
@@ -101,6 +157,14 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
     jsonData: unknown
   ) {
     try {
+      const lowerUrl = url.toLowerCase();
+      if (
+        lowerUrl.includes('/groceries/discover') ||
+        lowerUrl.includes('groceries-route=prefetch')
+      ) {
+        return;
+      }
+
       recordHeaders(reqHeaders);
       const { role, operationName } = classifyOperation(url, method, bodyText, jsonData);
       const isFavourites = role === 'favourites' || /\/(favorites|favourites|buy-lists)/i.test(window.location.pathname);
@@ -121,13 +185,14 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         snippet = '';
       }
 
+      const safeHeaders = stripSecretHeaders(reqHeaders);
       const op: CapturedOp = {
         id: `op-${Date.now()}-${++opSeq}`,
         role,
         operationName,
         url,
         method: method.toUpperCase(),
-        headers: reqHeaders,
+        headers: safeHeaders,
         bodyText,
         status,
         capturedAt: Date.now(),
@@ -138,6 +203,18 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
 
       if (role !== 'unknown') {
         opsByRole.set(role, op);
+      }
+      if (role === 'basket_mutate' && !opsByRole.has('basket_get')) {
+        const extractedGet = extractStandaloneGetBasketOp(
+          url,
+          method,
+          safeHeaders,
+          bodyText,
+          status
+        );
+        if (extractedGet) {
+          opsByRole.set('basket_get', extractedGet);
+        }
       }
       recentOps.unshift(op);
       if (recentOps.length > 35) recentOps.length = 35;
@@ -336,8 +413,33 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
       case 'SET_SAVED_OPS': {
         const saved = Array.isArray(payload.ops) ? (payload.ops as CapturedOp[]) : [];
         for (const op of saved) {
-          if (op.role && op.role !== 'unknown' && !opsByRole.has(op.role)) {
-            opsByRole.set(op.role, op);
+          const lowerUrl = (op.url ?? '').toLowerCase();
+          if (
+            lowerUrl.includes('/groceries/discover') ||
+            lowerUrl.includes('groceries-route=prefetch')
+          ) {
+            continue;
+          }
+          const reclassified = classifyOperation(op.url, op.method, op.bodyText);
+          const effectiveRole = reclassified.role;
+          if (effectiveRole !== 'unknown' && !opsByRole.has(effectiveRole)) {
+            opsByRole.set(effectiveRole, {
+              ...op,
+              role: effectiveRole,
+              operationName: reclassified.operationName ?? op.operationName,
+            });
+          }
+          if (effectiveRole === 'basket_mutate' && !opsByRole.has('basket_get')) {
+            const extractedGet = extractStandaloneGetBasketOp(
+              op.url,
+              op.method,
+              stripSecretHeaders(op.headers ?? {}),
+              op.bodyText,
+              op.status
+            );
+            if (extractedGet) {
+              opsByRole.set('basket_get', extractedGet);
+            }
           }
           if (op.headers) {
             recordHeaders(op.headers);
@@ -454,6 +556,17 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
             ok: false,
             needsCalibration: true,
             error: 'No trolley mutation endpoint captured yet.',
+          };
+        }
+
+        if (
+          mutateOp.url.toLowerCase().includes('xapi.tesco.com') &&
+          !liveHeaders['authorization'] &&
+          !mutateOp.headers['authorization']
+        ) {
+          return {
+            ok: false,
+            error: 'Waiting for Tesco session auth header — refresh page or click once on native Tesco.',
           };
         }
 
