@@ -268,7 +268,11 @@ function toProduct(
     department: str(node.superDepartmentName ?? node.departmentName ?? node.department),
     isSponsored: detectSponsored(raw) || detectSponsored(node),
     available,
-    isFavourite: context?.isFavourites ? true : node.isFavourite === true ? true : undefined,
+    isFavourite: context?.isFavourites
+      ? true
+      : node.isInFavourites === true || node.isFavourite === true
+        ? true
+        : undefined,
     favouriteRank: context?.isFavourites ? rank : undefined,
     lastSeenAt: now,
     source: context?.source,
@@ -537,6 +541,7 @@ export function extractTrolleyFromPayload(payload: unknown): TrolleyState | null
     ...computed,
     subtotal: best.totalPrice ?? computed.subtotal,
     clubcardSavings: best.discountsTotal ?? computed.clubcardSavings,
+    hasServerTotals: best.totalPrice !== null,
   };
 }
 
@@ -581,35 +586,47 @@ export function classifyOperation(
           }
         }
 
-        // 2. Basket query (ignore pure Analytics* queries)
+        // 2. Basket query (ignore sparse mfe-plp GetBasket without title/splitView and Analytics*)
         for (const op of ops) {
           const opName = str(op.operationName) ?? '';
+          const query = str(op.query) ?? '';
           if (/^analytics/i.test(opName)) continue;
           if (/^(get|fetch|load|view)?(basket|trolley|cart)/i.test(opName)) {
-            return { role: 'basket_get', operationName: opName };
+            const isRichBasket =
+              !query || /\btitle\b/i.test(query) || /\bsplitView\b/i.test(query);
+            if (isRichBasket) {
+              return { role: 'basket_get', operationName: opName };
+            }
           }
         }
 
         // 3. Favourites / usuals query
         for (const op of ops) {
           const opName = str(op.operationName) ?? '';
-          if (/favou?rite|usual|buy.?again|previously.?bought|my.?list/i.test(opName)) {
+          if (
+            /favou?rite|usual|buy.?again|previously.?bought|my.?list/i.test(opName) ||
+            (opName === 'GetCategoryProducts' &&
+              isRecord(op.variables) &&
+              op.variables.favourites === true)
+          ) {
             return { role: 'favourites', operationName: opName };
           }
         }
 
-        // 4. Search / PLP / category query
+        // 4. Search query (strictly search operations or explicit non-empty search term variables)
         for (const op of ops) {
           const opName = str(op.operationName) ?? '';
-          if (/search|productlist|category|browse|taxonomy|plp/i.test(opName)) {
+          const vars = isRecord(op.variables) ? op.variables : null;
+          const hasSearchTerm =
+            vars !== null &&
+            Boolean(str(vars.query) ?? str(vars.searchTerm) ?? str(vars.keyword));
+          if (/search/i.test(opName) || hasSearchTerm) {
             return { role: 'search', operationName: opName };
           }
         }
 
-        // If all operations in the GraphQL request are analytics-only, treat as unknown
-        if (ops.every((op) => /^analytics/i.test(str(op.operationName) ?? ''))) {
-          return { role: 'unknown', operationName: firstOpName };
-        }
+        // Valid GraphQL JSON that wasn't a search/favourites/basket op -> unknown (never fall through to loose bodyText regex)
+        return { role: 'unknown', operationName: firstOpName };
       }
     } catch {
       // non-JSON body — fall through to REST/URL classification

@@ -69,15 +69,16 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
     try {
       const parsed = JSON.parse(bodyText);
       if (!Array.isArray(parsed)) return null;
-      const getBasketEntry = parsed.find(
-        (entry) =>
-          typeof entry === 'object' &&
-          entry !== null &&
-          typeof (entry as Record<string, unknown>).operationName === 'string' &&
-          /^(get|fetch|load|view)?(basket|trolley|cart)$/i.test(
-            String((entry as Record<string, unknown>).operationName)
-          )
-      );
+      const getBasketEntry = parsed.find((entry) => {
+        if (typeof entry !== 'object' || entry === null) return false;
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.operationName !== 'string') return false;
+        if (!/^(get|fetch|load|view)?(basket|trolley|cart)$/i.test(rec.operationName)) {
+          return false;
+        }
+        const query = typeof rec.query === 'string' ? rec.query : '';
+        return !query || /\btitle\b/i.test(query) || /\bsplitView\b/i.test(query);
+      });
       if (!getBasketEntry) return null;
       return {
         id: `op-${Date.now()}-${++opSeq}`,
@@ -201,7 +202,16 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         sampleResponseSnippet: snippet,
       };
 
-      if (role !== 'unknown') {
+      if (role === 'basket_get') {
+        const extractedGet = extractStandaloneGetBasketOp(
+          url,
+          method,
+          safeHeaders,
+          bodyText,
+          status
+        );
+        opsByRole.set('basket_get', extractedGet ?? op);
+      } else if (role !== 'unknown') {
         opsByRole.set(role, op);
       }
       if (role === 'basket_mutate' && !opsByRole.has('basket_get')) {
@@ -422,7 +432,23 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
           }
           const reclassified = classifyOperation(op.url, op.method, op.bodyText);
           const effectiveRole = reclassified.role;
-          if (effectiveRole !== 'unknown' && !opsByRole.has(effectiveRole)) {
+          if (effectiveRole === 'basket_get' && !opsByRole.has('basket_get')) {
+            const extractedGet = extractStandaloneGetBasketOp(
+              op.url,
+              op.method,
+              stripSecretHeaders(op.headers ?? {}),
+              op.bodyText,
+              op.status
+            );
+            opsByRole.set(
+              'basket_get',
+              extractedGet ?? {
+                ...op,
+                role: effectiveRole,
+                operationName: reclassified.operationName ?? op.operationName,
+              }
+            );
+          } else if (effectiveRole !== 'unknown' && !opsByRole.has(effectiveRole)) {
             opsByRole.set(effectiveRole, {
               ...op,
               role: effectiveRole,

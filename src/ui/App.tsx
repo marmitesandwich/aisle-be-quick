@@ -48,14 +48,41 @@ function enrichTrolleyWithCatalog(
       title: isFallbackTitle ? (prod?.title ?? prevValidTitle ?? item.title) : item.title,
       price: item.price ?? prod?.price ?? prevItem?.price ?? null,
       clubcardPrice: item.clubcardPrice ?? prod?.clubcardPrice ?? prevItem?.clubcardPrice ?? null,
+      lineCost:
+        item.lineCost ??
+        (prevItem && prevItem.qty === item.qty ? prevItem.lineCost : null),
       imageUrl: item.imageUrl ?? prod?.imageUrl ?? prevItem?.imageUrl,
       unitPrice: item.unitPrice ?? prod?.unitPrice ?? prevItem?.unitPrice,
       unitOfMeasure: item.unitOfMeasure ?? prod?.unitOfMeasure ?? prevItem?.unitOfMeasure,
     };
   }
+
+  if (incoming.hasServerTotals) {
+    return {
+      ...incoming,
+      items: nextItems,
+    };
+  }
+
+  const sameQuantitiesAsPrev =
+    prev.hasServerTotals === true &&
+    Object.keys(nextItems).length === Object.keys(prev.items).length &&
+    Object.entries(nextItems).every(([id, item]) => prev.items[id]?.qty === item.qty);
+
+  if (sameQuantitiesAsPrev) {
+    return {
+      ...incoming,
+      items: nextItems,
+      subtotal: prev.subtotal,
+      clubcardSavings: prev.clubcardSavings,
+      hasServerTotals: true,
+    };
+  }
+
+  const recomputed = computeTrolleyTotals(nextItems, incoming.syncedAt);
   return {
-    ...incoming,
-    items: nextItems,
+    ...recomputed,
+    hasServerTotals: false,
   };
 }
 

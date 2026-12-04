@@ -191,7 +191,7 @@ describe('payload extraction', () => {
           {
             operationName: 'GetBasket',
             variables: { isClothingCCPEnabled: false },
-            query: 'query GetBasket { basket { items { id quantity originalQuantity } } }',
+            query: 'query GetBasket { basket { splitView { items { id quantity originalQuantity product { title } } } } }',
           },
         ])
       )
@@ -335,5 +335,129 @@ describe('payload extraction', () => {
       qty: 7,
       price: 0.12,
     });
+  });
+
+  it('classifies GetCategoryProducts browse as unknown and maps isInFavourites to isFavourite', () => {
+    const browseBody = JSON.stringify([
+      {
+        operationName: 'GetCategoryProducts',
+        variables: { page: 1, facet: 'b;Fruit', filterCriteria: [] },
+        query: 'query GetCategoryProducts($favourites: Boolean) { category(favourites: $favourites) { results { node { id title isInFavourites } } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', browseBody).role).toBe('unknown');
+
+    const extracted = extractProductsFromPayload({
+      data: {
+        category: {
+          results: [
+            {
+              node: {
+                id: '253560634',
+                tpnc: '253560634',
+                title: 'Tesco Apples',
+                isInFavourites: true,
+                price: { actual: 1.8 },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(extracted).toHaveLength(1);
+    expect(extracted[0].isFavourite).toBe(true);
+  });
+
+  it('classifies GetCategoryProducts with variables.favourites=true as favourites', () => {
+    const favBody = JSON.stringify([
+      {
+        operationName: 'GetCategoryProducts',
+        variables: { page: 1, favourites: true },
+        query: 'query GetCategoryProducts($favourites: Boolean) { category(favourites: $favourites) { results { node { id } } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', favBody)).toEqual({
+      role: 'favourites',
+      operationName: 'GetCategoryProducts',
+    });
+  });
+
+  it('treats sparse mfe-plp GetBasket, PlpSeoText, Taxonomy, and Page as unknown', () => {
+    const taxonomyPlusSparseBasket = JSON.stringify([
+      {
+        operationName: 'Taxonomy',
+        variables: { includeInspirationEvents: true },
+        query: 'query Taxonomy { taxonomy { catId name } }',
+      },
+      {
+        operationName: 'GetBasket',
+        variables: {},
+        query: 'query GetBasket { basket { id items { id quantity } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', taxonomyPlusSparseBasket).role).toBe('unknown');
+
+    const plpSeo = JSON.stringify([
+      {
+        operationName: 'PlpSeoText',
+        variables: { categoryName: 'fresh-fruit' },
+        query: 'query PlpSeoText { seoText { title } }',
+      },
+    ]);
+    expect(classifyOperation('/bff', 'POST', plpSeo).role).toBe('unknown');
+
+    const pageOp = JSON.stringify([
+      {
+        operationName: 'Page',
+        variables: { pageName: 'taxonomy-content-stamps' },
+        query: 'query Page { page { children { type } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', pageOp).role).toBe('unknown');
+  });
+
+  it('classifies batched [rich GetBasket, GetProfile, GetFulfilmentEstimatedArrival] as basket_get', () => {
+    const batch = JSON.stringify([
+      {
+        operationName: 'GetBasket',
+        variables: {},
+        query: 'query GetBasket { basket { splitView { totalPrice items { id quantity product { title } } } } }',
+      },
+      {
+        operationName: 'GetProfile',
+        variables: { status: 'Pending' },
+        query: 'query GetProfile { profile { isFirstTimeShopper } }',
+      },
+      {
+        operationName: 'GetFulfilmentEstimatedArrival',
+        variables: {},
+        query: 'query GetFulfilmentEstimatedArrival { fulfilmentEstimatedArrival { time { unit } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', batch)).toEqual({
+      role: 'basket_get',
+      operationName: 'GetBasket',
+    });
+  });
+
+  it('sets hasServerTotals based on presence of server totalPrice', () => {
+    const rich = extractTrolleyFromPayload({
+      data: {
+        basket: {
+          totalPrice: 42.5,
+          splitView: [{ items: [{ id: '1', quantity: 1, product: { id: '10', title: 'Milk', price: { actual: 1.5 } } }] }],
+        },
+      },
+    });
+    expect(rich?.hasServerTotals).toBe(true);
+
+    const sparse = extractTrolleyFromPayload({
+      data: {
+        basket: {
+          items: [{ id: '1', quantity: 2, product: { id: '10' } }],
+        },
+      },
+    });
+    expect(sparse?.hasServerTotals).toBe(false);
   });
 });

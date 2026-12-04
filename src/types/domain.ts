@@ -90,6 +90,7 @@ export interface TrolleyState {
   clubcardSavings: number;
   totalCount: number;
   syncedAt: number | null;
+  hasServerTotals?: boolean;
 }
 
 export interface CapturedOp {
