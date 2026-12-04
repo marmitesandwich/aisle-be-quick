@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import {
+  isStale,
+  normalizeSearchKey,
+  recordQueryTimestamp,
+  shouldAutoRefreshQuery,
+} from '../storage/cache-policy';
 import { ShimDatabase } from '../storage/db';
 import { type EnrichedProduct, filterAndSortProducts } from '../storage/filtering';
 import { TapBridge } from '../tesco/bridge';
@@ -7,7 +13,9 @@ import { computeTrolleyTotals } from '../tesco/normalizer';
 import { type QueueStateSnapshot, TrolleyMutationQueue } from '../tesco/queue';
 import {
   DEFAULT_SETTINGS,
+  EMPTY_CACHE_META,
   EMPTY_TROLLEY,
+  type CacheSyncMeta,
   type CapturedOp,
   type ItemMeta,
   type PricePoint,
@@ -92,14 +100,32 @@ export function App({ initialToggleRegister }: AppProps) {
   const queueRef = useRef<TrolleyMutationQueue | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const productsByIdRef = useRef<Map<string, Product>>(new Map());
+  const cacheMetaRef = useRef<CacheSyncMeta>(EMPTY_CACHE_META);
+  const searchSeqRef = useRef<number>(0);
+  const syncingFavouritesRef = useRef<boolean>(false);
+  const syncingTrolleyRef = useRef<boolean>(false);
+  const lastAutoFavAttemptRef = useRef<number>(0);
+  const lastAutoTrolleyAttemptRef = useRef<number>(0);
 
   const [isOpen, setIsOpen] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>('search');
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchScope, setSearchScope] = useState<'local' | 'live'>('local');
-  const [liveResults, setLiveResults] = useState<Product[] | null>(null);
+  const [searchMode, setSearchMode] = useState<'auto' | 'local'>('auto');
+  const [liveResults, setLiveResults] = useState<{ key: string; products: Product[] } | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
+  const [cacheMeta, setCacheMeta] = useState<CacheSyncMeta>(EMPTY_CACHE_META);
+
+  const updateCacheMeta = (updater: (prev: CacheSyncMeta) => CacheSyncMeta) => {
+    setCacheMeta((prev) => {
+      const next = updater(prev);
+      cacheMetaRef.current = next;
+      if (dbRef.current) {
+        void dbRef.current.saveCacheMeta(next);
+      }
+      return next;
+    });
+  };
 
   const [products, setProducts] = useState<Product[]>([]);
   const [priceHistoryMap, setPriceHistoryMap] = useState<Map<string, PricePoint[]>>(new Map());
@@ -217,6 +243,12 @@ export function App({ initialToggleRegister }: AppProps) {
 
       if (payload.trolley) {
         applyTrolleyUpdate(payload.trolley, latestCatalog);
+        if (payload.trolley.hasServerTotals) {
+          updateCacheMeta((prev) => ({ ...prev, lastTrolleySyncAt: Date.now() }));
+        }
+      }
+      if (payload.isFavourites && payload.products.length > 0) {
+        updateCacheMeta((prev) => ({ ...prev, lastFavouritesSyncAt: Date.now() }));
       }
 
       if (payload.op.role === 'basket_mutate') {
@@ -240,6 +272,7 @@ export function App({ initialToggleRegister }: AppProps) {
         storedTrolley,
         storedOps,
         storedSettings,
+        storedCacheMeta,
       ] = await Promise.all([
         db.getAllProducts(),
         db.getPriceHistoryMap(),
@@ -248,11 +281,25 @@ export function App({ initialToggleRegister }: AppProps) {
         db.getTrolley(),
         db.getCapturedOps(),
         db.getSettings(),
+        db.getCacheMeta(),
       ]);
 
-      const bootCatalog = new Map(storedProducts.map((p) => [p.id, p]));
+      const protectedIds = new Set<string>();
+      for (const l of storedLists) {
+        for (const item of l.items) protectedIds.add(item.productId);
+      }
+      for (const id of storedMeta.keys()) protectedIds.add(id);
+      for (const id of Object.keys(storedTrolley.items)) protectedIds.add(id);
+
+      const prunedCount = await db.pruneStaleProducts(protectedIds, storedSettings.pruneAfterDays);
+      const effectiveProducts =
+        prunedCount > 0 ? await db.getAllProducts() : storedProducts;
+
+      const bootCatalog = new Map(effectiveProducts.map((p) => [p.id, p]));
       productsByIdRef.current = bootCatalog;
-      setProducts(storedProducts);
+      cacheMetaRef.current = storedCacheMeta;
+      setCacheMeta(storedCacheMeta);
+      setProducts(effectiveProducts);
       setPriceHistoryMap(storedHistory);
       setItemMetaMap(storedMeta);
       setLists(storedLists);
@@ -321,10 +368,22 @@ export function App({ initialToggleRegister }: AppProps) {
   );
 
   const displayedProducts = useMemo(() => {
-    const baseList =
-      activeTab === 'search' && searchScope === 'live' && liveResults !== null
-        ? liveResults
-        : products;
+    const activeKey = normalizeSearchKey(searchQuery);
+    let baseList = products;
+
+    if (
+      activeTab === 'search' &&
+      searchMode === 'auto' &&
+      liveResults !== null &&
+      liveResults.key === activeKey
+    ) {
+      const merged = new Map<string, Product>();
+      for (const p of liveResults.products) merged.set(p.id, p);
+      for (const p of products) {
+        if (!merged.has(p.id)) merged.set(p.id, p);
+      }
+      baseList = Array.from(merged.values());
+    }
 
     return filterAndSortProducts(baseList, {
       query: activeTab === 'search' || activeTab === 'favourites' ? searchQuery : '',
@@ -341,7 +400,7 @@ export function App({ initialToggleRegister }: AppProps) {
     });
   }, [
     activeTab,
-    searchScope,
+    searchMode,
     liveResults,
     products,
     searchQuery,
@@ -357,12 +416,15 @@ export function App({ initialToggleRegister }: AppProps) {
   ]);
 
   // Actions
-  const handleRunLiveSearch = async (queryOverride?: string) => {
+  const handleRunLiveSearch = async (
+    queryOverride?: string,
+    opts?: { silent?: boolean }
+  ) => {
     const q = (queryOverride ?? searchQuery).trim();
     if (!q || !bridgeRef.current || !dbRef.current) return;
+    const key = normalizeSearchKey(q);
+    const seq = ++searchSeqRef.current;
     setLiveLoading(true);
-    setSearchScope('live');
-    setActiveTab('search');
     try {
       const res = await bridgeRef.current.call<{
         products: Product[];
@@ -370,8 +432,10 @@ export function App({ initialToggleRegister }: AppProps) {
         source: string;
       }>('REPLAY_SEARCH', { query: q, page: 1, count: 48 });
 
+      if (seq !== searchSeqRef.current) return;
       const found = res.products ?? [];
-      setLiveResults(found);
+      setLiveResults({ key, products: found });
+      updateCacheMeta((prev) => recordQueryTimestamp(prev, q));
       if (found.length > 0) {
         const updated = await dbRef.current.upsertProducts(found);
         const nextCat = new Map(updated.products.map((p) => [p.id, p]));
@@ -382,17 +446,25 @@ export function App({ initialToggleRegister }: AppProps) {
       if (res.trolley) {
         applyTrolleyUpdate(res.trolley);
       }
-      showToast(`Loaded ${found.length} live results (${res.source}).`);
+      if (!opts?.silent) {
+        showToast(`Loaded ${found.length} live results (${res.source}).`);
+      }
     } catch (err) {
-      showToast(`Live search failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!opts?.silent) {
+        showToast(`Live search failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setLiveLoading(false);
+      if (seq === searchSeqRef.current) {
+        setLiveLoading(false);
+      }
     }
   };
 
-  const handleSyncFavourites = async () => {
-    if (!bridgeRef.current || !dbRef.current) return;
-    setLiveLoading(true);
+  const handleSyncFavourites = async (opts?: { silent?: boolean }) => {
+    if (!bridgeRef.current || !dbRef.current || syncingFavouritesRef.current) return;
+    syncingFavouritesRef.current = true;
+    lastAutoFavAttemptRef.current = Date.now();
+    if (!opts?.silent) setLiveLoading(true);
     try {
       const res = await bridgeRef.current.call<{
         products: Product[];
@@ -406,22 +478,30 @@ export function App({ initialToggleRegister }: AppProps) {
         productsByIdRef.current = nextCat;
         setProducts(updated.products);
         setPriceHistoryMap(updated.priceHistoryMap);
-        showToast(`Synced ${favs.length} favourites/usuals.`);
-      } else {
+        updateCacheMeta((prev) => ({ ...prev, lastFavouritesSyncAt: Date.now() }));
+        if (!opts?.silent) {
+          showToast(`Synced ${favs.length} favourites/usuals.`);
+        }
+      } else if (!opts?.silent) {
         showToast('No favourites returned — open your Tesco Favourites page once while logged in.');
       }
       if (res.trolley) {
         applyTrolleyUpdate(res.trolley);
       }
     } catch (err) {
-      showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!opts?.silent) {
+        showToast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setLiveLoading(false);
+      syncingFavouritesRef.current = false;
+      if (!opts?.silent) setLiveLoading(false);
     }
   };
 
-  const handleRefreshTrolley = async () => {
-    if (!bridgeRef.current || !dbRef.current) return;
+  const handleRefreshTrolley = async (opts?: { silent?: boolean }) => {
+    if (!bridgeRef.current || !dbRef.current || syncingTrolleyRef.current) return;
+    syncingTrolleyRef.current = true;
+    lastAutoTrolleyAttemptRef.current = Date.now();
     try {
       const res = await bridgeRef.current.call<{
         trolley: TrolleyState | null;
@@ -429,14 +509,90 @@ export function App({ initialToggleRegister }: AppProps) {
       }>('GET_TROLLEY');
       if (res.trolley) {
         applyTrolleyUpdate(res.trolley);
-        showToast(`Synced trolley (${res.trolley.totalCount} items).`);
-      } else {
+        updateCacheMeta((prev) => ({ ...prev, lastTrolleySyncAt: Date.now() }));
+        if (!opts?.silent) {
+          showToast(`Synced trolley (${res.trolley.totalCount} items).`);
+        }
+      } else if (!opts?.silent) {
         showToast('Could not read trolley from page — visit /groceries/en-GB/trolley once to calibrate.');
       }
     } catch (err) {
-      showToast(`Trolley refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!opts?.silent) {
+        showToast(`Trolley refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      syncingTrolleyRef.current = false;
     }
   };
+
+  const handleRefreshAll = async () => {
+    setLiveLoading(true);
+    try {
+      const tasks: Promise<unknown>[] = [
+        handleRefreshTrolley({ silent: true }),
+        handleSyncFavourites({ silent: true }),
+      ];
+      if (searchQuery.trim().length >= 2) {
+        tasks.push(handleRunLiveSearch(searchQuery, { silent: true }));
+      }
+      await Promise.all(tasks);
+      showToast('Refreshed trolley, favourites, and active search.');
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  // SWR: auto-revalidate stale search queries in the background while typing
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'search' || searchMode !== 'auto' || !settings.autoRefreshCache) {
+      return;
+    }
+    if (!shouldAutoRefreshQuery(searchQuery, cacheMetaRef.current, settings.searchCacheTtlMinutes)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handleRunLiveSearch(searchQuery, { silent: true });
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [
+    isOpen,
+    activeTab,
+    searchQuery,
+    searchMode,
+    settings.autoRefreshCache,
+    settings.searchCacheTtlMinutes,
+  ]);
+
+  // SWR: auto-refresh stale favourites & trolley when overlay is opened
+  useEffect(() => {
+    if (!isOpen || !settings.autoRefreshCache) return;
+    const now = Date.now();
+    const hasFavOp = capturedOps.some((o) => o.role === 'favourites');
+    const hasBasketOp = capturedOps.some((o) => o.role === 'basket_get');
+
+    if (
+      hasFavOp &&
+      isStale(cacheMetaRef.current.lastFavouritesSyncAt, settings.favouritesCacheTtlMinutes, now) &&
+      now - lastAutoFavAttemptRef.current > 60_000
+    ) {
+      void handleSyncFavourites({ silent: true });
+    }
+
+    if (
+      hasBasketOp &&
+      isStale(trolley.syncedAt, settings.trolleyCacheTtlMinutes, now) &&
+      now - lastAutoTrolleyAttemptRef.current > 60_000
+    ) {
+      void handleRefreshTrolley({ silent: true });
+    }
+  }, [
+    isOpen,
+    activeTab,
+    settings.autoRefreshCache,
+    settings.favouritesCacheTtlMinutes,
+    settings.trolleyCacheTtlMinutes,
+    capturedOps.length,
+  ]);
 
   const handleChangeProductQty = (
     item: {
@@ -813,10 +969,9 @@ export function App({ initialToggleRegister }: AppProps) {
           className="tfs-search-wrap"
           onSubmit={(e) => {
             e.preventDefault();
-            if (searchScope === 'live') {
+            setActiveTab('search');
+            if (searchQuery.trim()) {
               void handleRunLiveSearch();
-            } else {
-              setActiveTab('search');
             }
           }}
         >
@@ -824,7 +979,7 @@ export function App({ initialToggleRegister }: AppProps) {
             ref={searchInputRef}
             type="text"
             className="tfs-search-input"
-            placeholder="Filter cached items or search live Tesco... (/)"
+            placeholder="Instant search (auto-syncs live Tesco)... (/)"
             value={searchQuery}
             onInput={(e) => {
               const val = (e.target as HTMLInputElement).value;
@@ -847,28 +1002,27 @@ export function App({ initialToggleRegister }: AppProps) {
           )}
           <button
             type="button"
-            className={`tfs-scope-toggle ${searchScope === 'live' ? 'live' : ''}`}
+            className={`tfs-scope-toggle ${searchMode === 'auto' ? 'live' : ''}`}
             onClick={() => {
-              const next = searchScope === 'local' ? 'live' : 'local';
-              setSearchScope(next);
-              if (next === 'live' && searchQuery.trim()) {
-                void handleRunLiveSearch();
-              } else if (next === 'local') {
+              const next = searchMode === 'auto' ? 'local' : 'auto';
+              setSearchMode(next);
+              if (next === 'local') {
                 setLiveResults(null);
               }
             }}
-            title="Toggle between zero-latency Local Cache and Live Tesco Search"
+            title="Auto (Live): instant cache + background Tesco refresh. Local Only: offline cache only."
           >
-            {searchScope === 'live' ? 'Live Tesco' : 'Local Cache'}
+            {searchMode === 'auto' ? 'Auto (Live)' : 'Local Only'}
           </button>
-          {searchScope === 'live' && (
+          {searchQuery.trim() && (
             <button
               type="submit"
               className="tfs-btn tfs-btn-accent"
               style={{ marginLeft: '4px', padding: '4px 8px' }}
               disabled={liveLoading}
+              title="Force live Tesco search refresh now"
             >
-              {liveLoading ? '...' : 'Go'}
+              {liveLoading ? '…' : '↻'}
             </button>
           )}
         </form>
@@ -878,10 +1032,11 @@ export function App({ initialToggleRegister }: AppProps) {
         <button
           type="button"
           className="tfs-btn-header"
-          onClick={() => void handleSyncFavourites()}
+          onClick={() => void handleRefreshAll()}
           disabled={liveLoading}
+          title="Refresh trolley, favourites, and current search from Tesco"
         >
-          ↻ Sync Favourites
+          {liveLoading ? '↻ Syncing…' : '↻ Refresh'}
         </button>
         <button
           type="button"
@@ -964,14 +1119,8 @@ export function App({ initialToggleRegister }: AppProps) {
                 View: {density === 'table' ? 'Dense Table' : 'Compact Grid'}
               </button>
 
-              {searchScope === 'local' && searchQuery.trim() && (
-                <button
-                  type="button"
-                  className="tfs-btn tfs-btn-primary"
-                  onClick={() => void handleRunLiveSearch()}
-                >
-                  Search Live Tesco for &ldquo;{searchQuery.trim()}&rdquo;
-                </button>
+              {liveLoading && (
+                <span className="tfs-pill tfs-pill-note">Refreshing live…</span>
               )}
 
               <span className="tfs-stat-muted">
@@ -1065,7 +1214,10 @@ export function App({ initialToggleRegister }: AppProps) {
               <InspectorView
                 capturedOps={capturedOps}
                 settings={settings}
+                cacheMeta={cacheMeta}
+                trolleySyncedAt={trolley.syncedAt}
                 onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+                onRefreshAll={handleRefreshAll}
                 onStartCalibration={() => {
                   setIsOpen(false);
                   setCalibrating(true);
@@ -1093,6 +1245,8 @@ export function App({ initialToggleRegister }: AppProps) {
                 onClearCache={async () => {
                   if (!dbRef.current) return;
                   await dbRef.current.clearCachedCatalog();
+                  cacheMetaRef.current = EMPTY_CACHE_META;
+                  setCacheMeta(EMPTY_CACHE_META);
                   setProducts([]);
                   setPriceHistoryMap(new Map());
                   setCapturedOps([]);

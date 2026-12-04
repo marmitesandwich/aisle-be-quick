@@ -1,12 +1,15 @@
 import { useRef, useState } from 'preact/hooks';
 import { redactCapturedOp } from '../../tesco/replay';
-import type { CapturedOp, OpRole, ShimSettings } from '../../types/domain';
+import type { CacheSyncMeta, CapturedOp, OpRole, ShimSettings } from '../../types/domain';
 import { formatTimeAgo } from '../format';
 
 interface InspectorViewProps {
   capturedOps: CapturedOp[];
   settings: ShimSettings;
+  cacheMeta: CacheSyncMeta;
+  trolleySyncedAt: number | null;
   onUpdateSettings: (patch: Partial<ShimSettings>) => void;
+  onRefreshAll: () => Promise<void>;
   onStartCalibration: () => void;
   onExportBackup: () => Promise<string>;
   onImportBackup: (json: string) => Promise<void>;
@@ -24,7 +27,10 @@ const ROLE_LABELS: Array<{ role: OpRole; label: string; fallbackNote: string }> 
 export function InspectorView({
   capturedOps,
   settings,
+  cacheMeta,
+  trolleySyncedAt,
   onUpdateSettings,
+  onRefreshAll,
   onStartCalibration,
   onExportBackup,
   onImportBackup,
@@ -109,8 +115,18 @@ export function InspectorView({
       </div>
 
       <div className="tfs-panel">
-        <h3 className="tfs-panel-title">Settings & Local Backup</h3>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center', marginBottom: '12px' }}>
+        <h3 className="tfs-panel-title">Settings &amp; Automatic Cache</h3>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center', marginBottom: '10px' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={settings.autoRefreshCache}
+              onChange={(e) =>
+                onUpdateSettings({ autoRefreshCache: (e.target as HTMLInputElement).checked })
+              }
+            />
+            Auto-refresh stale cache (search, favourites, trolley)
+          </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -131,12 +147,63 @@ export function InspectorView({
             />
             Hide sponsored items by default
           </label>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', marginBottom: '10px' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            Search TTL (min):
+            <input
+              type="number"
+              className="tfs-input-sm"
+              style={{ width: '68px' }}
+              min={1}
+              max={1440}
+              value={settings.searchCacheTtlMinutes}
+              onChange={(e) =>
+                onUpdateSettings({
+                  searchCacheTtlMinutes: Math.max(1, Number((e.target as HTMLInputElement).value) || 15),
+                })
+              }
+            />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            Favourites TTL (min):
+            <input
+              type="number"
+              className="tfs-input-sm"
+              style={{ width: '68px' }}
+              min={1}
+              max={1440}
+              value={settings.favouritesCacheTtlMinutes}
+              onChange={(e) =>
+                onUpdateSettings({
+                  favouritesCacheTtlMinutes: Math.max(1, Number((e.target as HTMLInputElement).value) || 60),
+                })
+              }
+            />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            Prune unused items after (days):
+            <input
+              type="number"
+              className="tfs-input-sm"
+              style={{ width: '68px' }}
+              min={1}
+              max={365}
+              value={settings.pruneAfterDays}
+              onChange={(e) =>
+                onUpdateSettings({
+                  pruneAfterDays: Math.max(1, Number((e.target as HTMLInputElement).value) || 30),
+                })
+              }
+            />
+          </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             Queue pacing (ms):
             <input
               type="number"
               className="tfs-input-sm"
-              style={{ width: '80px' }}
+              style={{ width: '74px' }}
               min={150}
               max={3000}
               step={50}
@@ -148,6 +215,21 @@ export function InspectorView({
               }
             />
           </label>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', fontSize: '12px', color: '#475569', marginBottom: '12px' }}>
+          <span>
+            Favourites: <strong>{formatTimeAgo(cacheMeta.lastFavouritesSyncAt)}</strong> · Trolley:{' '}
+            <strong>{formatTimeAgo(trolleySyncedAt)}</strong> · Cached queries:{' '}
+            <strong>{Object.keys(cacheMeta.searchQueryTimestamps).length}</strong>
+          </span>
+          <button
+            type="button"
+            className="tfs-btn tfs-btn-accent"
+            onClick={() => void onRefreshAll()}
+          >
+            ↻ Refresh All Now
+          </button>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>

@@ -1,7 +1,9 @@
 import { classifyOperation } from '../tesco/normalizer';
 import {
   DEFAULT_SETTINGS,
+  EMPTY_CACHE_META,
   EMPTY_TROLLEY,
+  type CacheSyncMeta,
   type CapturedOp,
   type ItemMeta,
   type PricePoint,
@@ -10,6 +12,7 @@ import {
   type ShoppingList,
   type TrolleyState,
 } from '../types/domain';
+import { selectPrunableProductIds } from './cache-policy';
 
 const DB_NAME = '__tesco_fast_shim_v1';
 const DB_VERSION = 1;
@@ -338,6 +341,58 @@ export class ShimDatabase {
     await this.withStore(STORES.KV, 'readwrite', (s) => s.put({ key: 'settings', value: settings }));
   }
 
+  async getCacheMeta(): Promise<CacheSyncMeta> {
+    await this.init();
+    if (!this.db) {
+      const saved = this.memKv.get('cacheMeta') as Partial<CacheSyncMeta> | undefined;
+      return {
+        ...EMPTY_CACHE_META,
+        ...(saved ?? {}),
+        searchQueryTimestamps: { ...(saved?.searchQueryTimestamps ?? {}) },
+      };
+    }
+    const row = await this.withStore<{ key: string; value: Partial<CacheSyncMeta> }>(
+      STORES.KV,
+      'readonly',
+      (s) => s.get('cacheMeta')
+    );
+    return {
+      ...EMPTY_CACHE_META,
+      ...(row?.value ?? {}),
+      searchQueryTimestamps: { ...(row?.value?.searchQueryTimestamps ?? {}) },
+    };
+  }
+
+  async saveCacheMeta(meta: CacheSyncMeta): Promise<void> {
+    await this.init();
+    if (!this.db) {
+      this.memKv.set('cacheMeta', meta);
+      return;
+    }
+    await this.withStore(STORES.KV, 'readwrite', (s) => s.put({ key: 'cacheMeta', value: meta }));
+  }
+
+  async pruneStaleProducts(protectedIds: Set<string>, maxAgeDays: number): Promise<number> {
+    await this.init();
+    const all = await this.getAllProducts();
+    const prunable = selectPrunableProductIds(all, protectedIds, maxAgeDays);
+    if (prunable.length === 0) return 0;
+
+    if (!this.db) {
+      for (const id of prunable) this.memProducts.delete(id);
+      return prunable.length;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = this.db!.transaction(STORES.PRODUCTS, 'readwrite');
+      const store = tx.objectStore(STORES.PRODUCTS);
+      for (const id of prunable) store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return prunable.length;
+  }
+
   async getCapturedOps(): Promise<CapturedOp[]> {
     await this.init();
     const ops = this.db
@@ -407,16 +462,18 @@ export class ShimDatabase {
       this.memProducts.clear();
       this.memHistory = [];
       this.memOps.clear();
+      this.memKv.delete('cacheMeta');
       return;
     }
     await new Promise<void>((resolve, reject) => {
       const tx = this.db!.transaction(
-        [STORES.PRODUCTS, STORES.PRICE_HISTORY, STORES.CAPTURED_OPS],
+        [STORES.PRODUCTS, STORES.PRICE_HISTORY, STORES.CAPTURED_OPS, STORES.KV],
         'readwrite'
       );
       tx.objectStore(STORES.PRODUCTS).clear();
       tx.objectStore(STORES.PRICE_HISTORY).clear();
       tx.objectStore(STORES.CAPTURED_OPS).clear();
+      tx.objectStore(STORES.KV).delete('cacheMeta');
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

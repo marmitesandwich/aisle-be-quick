@@ -1,7 +1,7 @@
 import { Fragment } from 'preact';
 import type { EnrichedProduct } from '../../storage/filtering';
 import type { PricePoint, ShoppingList } from '../../types/domain';
-import { formatGbp, formatUnitPrice } from '../format';
+import { formatGbp, formatTimeAgo, formatUnitPrice } from '../format';
 import { ProductDetailRow } from './ProductDetailRow';
 
 interface ProductListProps {
@@ -119,6 +119,9 @@ export function ProductList({
                     {p.isSponsored && <span className="tfs-pill tfs-pill-sponsored">Sponsored</span>}
                     {!p.available && <span className="tfs-pill tfs-pill-oos">Out of stock</span>}
                     {p.meta?.note && <span className="tfs-pill tfs-pill-note">Note</span>}
+                    {Date.now() - p.lastSeenAt > 86_400_000 && (
+                      <span className="tfs-pill tfs-pill-sponsored">Cached {formatTimeAgo(p.lastSeenAt)}</span>
+                    )}
                     {renderTrendPill(p)}
                   </div>
                 </div>
@@ -230,6 +233,9 @@ export function ProductList({
                         {p.isSponsored && <span className="tfs-pill tfs-pill-sponsored">Sponsored</span>}
                         {!p.available && <span className="tfs-pill tfs-pill-oos">Out of stock</span>}
                         {p.meta?.hidden && <span className="tfs-pill tfs-pill-sponsored">Hidden</span>}
+                        {Date.now() - p.lastSeenAt > 86_400_000 && (
+                          <span className="tfs-pill tfs-pill-sponsored">Cached {formatTimeAgo(p.lastSeenAt)}</span>
+                        )}
                         {p.meta?.note && (
                           <span className="tfs-pill tfs-pill-note" title={p.meta.note}>
                             Note: {p.meta.note.slice(0, 26)}

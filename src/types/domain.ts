@@ -117,6 +117,11 @@ export interface ShimSettings {
   density: 'table' | 'grid';
   autoOpenOverlay: boolean;
   queueDelayMs: number;
+  autoRefreshCache: boolean;
+  searchCacheTtlMinutes: number;
+  favouritesCacheTtlMinutes: number;
+  trolleyCacheTtlMinutes: number;
+  pruneAfterDays: number;
 }
 
 export const DEFAULT_SETTINGS: ShimSettings = {
@@ -128,6 +133,23 @@ export const DEFAULT_SETTINGS: ShimSettings = {
   density: 'table',
   autoOpenOverlay: false,
   queueDelayMs: 400,
+  autoRefreshCache: true,
+  searchCacheTtlMinutes: 15,
+  favouritesCacheTtlMinutes: 60,
+  trolleyCacheTtlMinutes: 10,
+  pruneAfterDays: 30,
+};
+
+export interface CacheSyncMeta {
+  lastFavouritesSyncAt: number | null;
+  lastTrolleySyncAt: number | null;
+  searchQueryTimestamps: Record<string, number>;
+}
+
+export const EMPTY_CACHE_META: CacheSyncMeta = {
+  lastFavouritesSyncAt: null,
+  lastTrolleySyncAt: null,
+  searchQueryTimestamps: {},
 };
 
 export const EMPTY_TROLLEY: TrolleyState = {
