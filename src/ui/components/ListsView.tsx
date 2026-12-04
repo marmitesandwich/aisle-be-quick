@@ -1,6 +1,7 @@
 import { Fragment } from 'preact';
 import { useMemo, useState } from 'preact/hooks';
-import { parseQuickTextList } from '../../storage/usuals';
+import { deriveGenericQuery, findBestProductForGenericQuery, findCheaperAlternativesMap } from '../../storage/alternatives';
+import { countMatchingTrolleyQty, parseQuickTextList } from '../../storage/usuals';
 import type {
   Product,
   ShoppingList,
@@ -14,6 +15,8 @@ interface ListsViewProps {
   lists: ShoppingList[];
   products: Product[];
   productsById: Map<string, Product>;
+  hiddenIds: Set<string>;
+  hideMarketplace: boolean;
   trolley: TrolleyState;
   tescoLists: TescoNativeList[];
   onCreateList: (name: string) => void;
@@ -25,16 +28,21 @@ interface ListsViewProps {
   onRenameList: (id: string, name: string) => void;
   onDeleteList: (id: string) => void;
   onAddProductToList: (listId: string, product: Product) => void;
+  onAddGenericToList: (listId: string, genericQuery: string) => void;
+  onToggleItemFlexible: (listId: string, item: ShoppingListItem, resolvedProduct: Product | null) => void;
   onUpdateListItemQty: (listId: string, productId: string, qty: number) => void;
   onRemoveListItem: (listId: string, productId: string) => void;
   onAddAllToTrolley: (list: ShoppingList, mode: 'add' | 'ensure_min') => void;
   onChangeTrolleyQty: (product: Product | { id: string; title: string; price: number | null; clubcardPrice: number | null }, nextQty: number) => void;
+  onFindCheaper: (item: { title: string; brand?: string }) => void;
 }
 
 export function ListsView({
   lists,
   products,
   productsById,
+  hiddenIds,
+  hideMarketplace,
   trolley,
   tescoLists,
   onCreateList,
@@ -46,10 +54,13 @@ export function ListsView({
   onRenameList,
   onDeleteList,
   onAddProductToList,
+  onAddGenericToList,
+  onToggleItemFlexible,
   onUpdateListItemQty,
   onRemoveListItem,
   onAddAllToTrolley,
   onChangeTrolleyQty,
+  onFindCheaper,
 }: ListsViewProps) {
   const [activeListId, setActiveListId] = useState<string>(lists[0]?.id ?? '');
   const [newName, setNewName] = useState('');
@@ -86,6 +97,17 @@ export function ListsView({
     return parseQuickTextList(pasteText, products);
   }, [pasteOpen, pasteText, products]);
 
+  const resolveItemState = (item: ShoppingListItem) => {
+    const isFlexible = Boolean(item.pickCheapest && item.genericQuery);
+    const resolved = isFlexible
+      ? findBestProductForGenericQuery(item.genericQuery!, products, hiddenIds, hideMarketplace)
+      : productsById.get(item.productId) ?? null;
+    const inTrolley = isFlexible
+      ? countMatchingTrolleyQty(trolley, item.genericQuery!, productsById)
+      : trolley.items[item.productId]?.qty ?? 0;
+    return { isFlexible, resolved, inTrolley };
+  };
+
   const listMetrics = useMemo(() => {
     if (!activeList) return { estimatedTotal: 0, satisfiedCount: 0, missingCount: 0 };
     let estimatedTotal = 0;
@@ -93,31 +115,30 @@ export function ListsView({
     let missingCount = 0;
 
     for (const item of activeList.items) {
-      const p = productsById.get(item.productId);
-      const price = p?.clubcardPrice ?? p?.price ?? item.fallbackPrice ?? 0;
+      const { resolved, inTrolley } = resolveItemState(item);
+      const price = resolved?.clubcardPrice ?? resolved?.price ?? item.fallbackPrice ?? 0;
       estimatedTotal += price * item.qty;
-      const inTrolley = trolley.items[item.productId]?.qty ?? 0;
       if (inTrolley >= item.qty) satisfiedCount += 1;
       else missingCount += 1;
     }
     return { estimatedTotal, satisfiedCount, missingCount };
-  }, [activeList, productsById, trolley]);
+  }, [activeList, productsById, products, hiddenIds, hideMarketplace, trolley]);
 
   const visibleItems = useMemo(() => {
     if (!activeList) return [];
     const filtered = activeList.items.filter((item) => {
-      const inTrolley = trolley.items[item.productId]?.qty ?? 0;
+      const { inTrolley } = resolveItemState(item);
       if (itemFilter === 'missing') return inTrolley < item.qty;
       if (itemFilter === 'in_trolley') return inTrolley >= item.qty;
       return true;
     });
     if (!groupByAisle) return filtered;
     return [...filtered].sort((a, b) => {
-      const aisleA = productsById.get(a.productId)?.aisle ?? 'Other';
-      const aisleB = productsById.get(b.productId)?.aisle ?? 'Other';
+      const aisleA = resolveItemState(a).resolved?.aisle ?? 'Other';
+      const aisleB = resolveItemState(b).resolved?.aisle ?? 'Other';
       return aisleA.localeCompare(aisleB) || a.fallbackTitle.localeCompare(b.fallbackTitle);
     });
-  }, [activeList, itemFilter, groupByAisle, trolley, productsById]);
+  }, [activeList, itemFilter, groupByAisle, trolley, productsById, products, hiddenIds, hideMarketplace]);
 
   const groupedSections = useMemo(() => {
     if (!groupByAisle) {
@@ -125,13 +146,23 @@ export function ListsView({
     }
     const map = new Map<string, ShoppingListItem[]>();
     for (const item of visibleItems) {
-      const aisle = productsById.get(item.productId)?.aisle ?? 'Other / Uncategorised';
+      const aisle = resolveItemState(item).resolved?.aisle ?? 'Other / Uncategorised';
       const arr = map.get(aisle) ?? [];
       arr.push(item);
       map.set(aisle, arr);
     }
     return Array.from(map.entries()).map(([aisle, items]) => ({ aisle, items }));
-  }, [groupByAisle, visibleItems, productsById]);
+  }, [groupByAisle, visibleItems, productsById, products, hiddenIds, hideMarketplace]);
+
+  const listCheaperMap = useMemo(() => {
+    const pinnedProds: Product[] = [];
+    for (const item of visibleItems) {
+      if (item.pickCheapest && item.genericQuery) continue;
+      const resolved = productsById.get(item.productId);
+      if (resolved) pinnedProds.push(resolved);
+    }
+    return findCheaperAlternativesMap(pinnedProds, products, hiddenIds, hideMarketplace);
+  }, [visibleItems, productsById, products, hiddenIds, hideMarketplace]);
 
   const progressPct =
     activeList && activeList.items.length > 0
@@ -203,7 +234,7 @@ export function ListsView({
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
             {lists.map((l) => {
               const inTrolleyCount = l.items.filter(
-                (it) => (trolley.items[it.productId]?.qty ?? 0) >= it.qty
+                (it) => resolveItemState(it).inTrolley >= it.qty
               ).length;
               return (
                 <button
@@ -380,7 +411,7 @@ export function ListsView({
                 value={quickAddQuery}
                 onInput={(e) => setQuickAddQuery((e.target as HTMLInputElement).value)}
               />
-              {quickAddMatches.length > 0 && (
+              {(quickAddQuery.trim().length >= 2 || quickAddMatches.length > 0) && (
                 <div
                   style={{
                     position: 'absolute',
@@ -392,10 +423,43 @@ export function ListsView({
                     border: '1px solid #cbd5e1',
                     borderRadius: '6px',
                     boxShadow: '0 10px 24px rgba(0,0,0,0.15)',
-                    maxHeight: '240px',
+                    maxHeight: '260px',
                     overflowY: 'auto',
                   }}
                 >
+                  {quickAddQuery.trim().length >= 2 && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '7px 10px',
+                        borderBottom: '1px solid #cbd5e1',
+                        background: '#f0fdf4',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 700, fontSize: '12.5px', color: '#166534' }}>
+                          🏷 Add flexible &ldquo;{quickAddQuery.trim()}&rdquo;
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#166534' }}>
+                          Brand-agnostic — auto-picks whichever brand is cheapest this week
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="tfs-btn tfs-btn-primary"
+                        style={{ background: '#15803d', borderColor: '#15803d' }}
+                        onClick={() => {
+                          onAddGenericToList(activeList.id, quickAddQuery.trim());
+                          setQuickAddQuery('');
+                        }}
+                      >
+                        + Flexible
+                      </button>
+                    </div>
+                  )}
                   {quickAddMatches.map((p) => (
                     <div
                       key={p.id}
@@ -471,9 +535,8 @@ export function ListsView({
                         </tr>
                       )}
                       {section.items.map((item) => {
-                        const p = productsById.get(item.productId);
+                        const { isFlexible, resolved: p, inTrolley } = resolveItemState(item);
                         const effPrice = p?.clubcardPrice ?? p?.price ?? item.fallbackPrice ?? null;
-                        const inTrolley = trolley.items[item.productId]?.qty ?? 0;
                         const isSatisfied = inTrolley >= item.qty;
                         const targetObj = p ?? {
                           id: item.productId,
@@ -484,12 +547,41 @@ export function ListsView({
                         return (
                           <tr key={item.productId} className="tfs-row">
                             <td>
-                              <div className="tfs-prod-title">
-                                {isSatisfied ? '✓ ' : ''}
-                                {p?.title ?? item.fallbackTitle}
-                              </div>
-                              {!groupByAisle && p?.aisle && (
-                                <div style={{ fontSize: '11px', color: '#64748b' }}>{p.aisle}</div>
+                              {isFlexible ? (
+                                <div>
+                                  <div className="tfs-prod-title" style={{ color: '#166534' }}>
+                                    {isSatisfied ? '✓ ' : ''}🏷 Any: {item.genericQuery}
+                                  </div>
+                                  <div style={{ fontSize: '11px', color: '#475569' }}>
+                                    {p
+                                      ? `Cheapest this week: ${p.title}`
+                                      : 'No cached match yet — search once to populate'}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="tfs-prod-title">
+                                    {isSatisfied ? '✓ ' : ''}
+                                    {p?.title ?? item.fallbackTitle}
+                                  </div>
+                                  {!groupByAisle && p?.aisle && (
+                                    <div style={{ fontSize: '11px', color: '#64748b' }}>{p.aisle}</div>
+                                  )}
+                                  {p && listCheaperMap.get(p.id) && (() => {
+                                    const hint = listCheaperMap.get(p.id)!;
+                                    return (
+                                      <button
+                                        type="button"
+                                        className="tfs-pill tfs-pill-drop"
+                                        style={{ border: 'none', cursor: 'pointer', marginTop: '3px' }}
+                                        onClick={() => onFindCheaper({ title: p.title, brand: p.brand })}
+                                        title={`Not cheapest! Click to search cheaper options than "${p.title}"`}
+                                      >
+                                        💸 −{hint.savingsPct}% cheaper: {hint.alternative.title}
+                                      </button>
+                                    );
+                                  })()}
+                                </div>
                               )}
                             </td>
                             <td>{formatGbp(effPrice)}</td>
@@ -545,13 +637,41 @@ export function ListsView({
                               </div>
                             </td>
                             <td>
-                              <button
-                                type="button"
-                                className="tfs-btn tfs-btn-danger"
-                                onClick={() => onRemoveListItem(activeList.id, item.productId)}
-                              >
-                                Remove
-                              </button>
+                              <div style={{ display: 'flex', gap: '4px' }}>
+                                <button
+                                  type="button"
+                                  className="tfs-btn"
+                                  title="Find cheaper / competing alternatives on live Tesco"
+                                  onClick={() =>
+                                    onFindCheaper(
+                                      isFlexible
+                                        ? { title: item.genericQuery! }
+                                        : { title: p?.title ?? item.fallbackTitle, brand: p?.brand }
+                                    )
+                                  }
+                                >
+                                  🔍
+                                </button>
+                                <button
+                                  type="button"
+                                  className="tfs-btn"
+                                  title={
+                                    isFlexible
+                                      ? 'Pin to this specific brand'
+                                      : `Make flexible (auto-picks cheapest "${deriveGenericQuery(p?.title ?? item.fallbackTitle, p?.brand)}")`
+                                  }
+                                  onClick={() => onToggleItemFlexible(activeList.id, item, p)}
+                                >
+                                  {isFlexible ? 'Pin' : 'Flexible'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="tfs-btn tfs-btn-danger"
+                                  onClick={() => onRemoveListItem(activeList.id, item.productId)}
+                                >
+                                  Remove
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );

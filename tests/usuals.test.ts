@@ -152,4 +152,81 @@ describe('usuals, purchase history, and forgotten prompts', () => {
     expect(parsed[2]).toMatchObject({ qty: 1 });
     expect(parsed[2].match?.id).toBe('102');
   });
+
+  it('satisfies flexible generic recurring items with any matching brand in trolley and suggests cheapest otherwise', () => {
+    const now = 100 * DAY;
+    const breadCatalog: Product[] = [
+      ...sampleProducts,
+      {
+        id: '104',
+        title: 'Hovis Soft Sliced Bread 800g',
+        price: 0.76,
+        clubcardPrice: null,
+        unitPrice: 0.95,
+        unitOfMeasure: 'kg',
+        isSponsored: false,
+        available: true,
+        lastSeenAt: now,
+      },
+    ];
+
+    const flexList: ShoppingList[] = [
+      {
+        id: 'flex',
+        name: 'Staples',
+        isRecurring: true,
+        cadenceDays: 7,
+        items: [
+          {
+            productId: 'generic:sliced bread',
+            qty: 1,
+            fallbackTitle: 'sliced bread',
+            genericQuery: 'sliced bread',
+            pickCheapest: true,
+          },
+        ],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    // When trolley is empty, suggests the cheapest match (104 Hovis @ £1.00)
+    const missing = computeForgottenItems({
+      lists: flexList,
+      products: breadCatalog,
+      memory: EMPTY_SHOP_MEMORY,
+      trolley: EMPTY_TROLLEY,
+      hiddenIds: new Set(),
+      now,
+    });
+    const staplesSug = missing.find((s) => s.reason.includes('Staples'));
+    expect(staplesSug).toMatchObject({
+      productId: '104',
+      reason: 'Missing from Staples (cheapest this week)',
+    });
+
+    // When trolley has Warburtons (102), generic "sliced bread" is satisfied!
+    const trolleyWithWarburtons = {
+      ...EMPTY_TROLLEY,
+      items: {
+        '102': {
+          productId: '102',
+          qty: 1,
+          title: 'Warburtons Sliced Bread 800g',
+          price: 1.4,
+          clubcardPrice: 1.1,
+        },
+      },
+      totalCount: 1,
+    };
+    const satisfied = computeForgottenItems({
+      lists: flexList,
+      products: breadCatalog,
+      memory: EMPTY_SHOP_MEMORY,
+      trolley: trolleyWithWarburtons,
+      hiddenIds: new Set(),
+      now,
+    });
+    expect(satisfied.find((s) => s.reason.includes('Staples'))).toBeUndefined();
+  });
 });

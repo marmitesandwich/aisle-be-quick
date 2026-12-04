@@ -1,3 +1,4 @@
+import { isMarketplaceProduct } from '../tesco/normalizer';
 import type {
   ForgottenSuggestion,
   Product,
@@ -7,6 +8,7 @@ import type {
   ShoppingListItem,
   TrolleyState,
 } from '../types/domain';
+import { findBestProductForGenericQuery, matchesGenericQuery } from './alternatives';
 
 const MS_PER_DAY = 86_400_000;
 
@@ -163,6 +165,22 @@ export function buildAutoUsualsList(
   };
 }
 
+export function countMatchingTrolleyQty(
+  trolley: TrolleyState,
+  genericQuery: string,
+  catalogById?: Map<string, Product>
+): number {
+  let total = 0;
+  for (const tItem of Object.values(trolley.items)) {
+    if (tItem.qty <= 0) continue;
+    const prod = catalogById?.get(tItem.productId);
+    if (matchesGenericQuery(tItem.title, genericQuery, prod?.brand, prod?.aisle)) {
+      total += tItem.qty;
+    }
+  }
+  return total;
+}
+
 /**
  * Computes "Did you forget?" suggestions by checking recurring lists and overdue usuals
  * against the active trolley.
@@ -173,6 +191,7 @@ export function computeForgottenItems(opts: {
   memory: ShopMemory;
   trolley: TrolleyState;
   hiddenIds: Set<string>;
+  hideMarketplace?: boolean;
   now?: number;
   maxSuggestions?: number;
 }): ForgottenSuggestion[] {
@@ -191,6 +210,42 @@ export function computeForgottenItems(opts: {
   for (const list of opts.lists) {
     if (!list.isRecurring) continue;
     for (const item of list.items) {
+      if (item.pickCheapest && item.genericQuery) {
+        const currentMatchingQty = countMatchingTrolleyQty(opts.trolley, item.genericQuery, byId);
+        if (currentMatchingQty >= item.qty) continue;
+
+        const best = findBestProductForGenericQuery(
+          item.genericQuery,
+          opts.products,
+          opts.hiddenIds,
+          opts.hideMarketplace ?? true
+        );
+        const targetId = best?.id ?? item.productId;
+        if (isSuppressed(targetId)) continue;
+
+        const needed = item.qty - currentMatchingQty;
+        const reason =
+          currentMatchingQty === 0
+            ? `Missing from ${list.name} (cheapest this week)`
+            : `Need ${needed} more for ${list.name}`;
+        const priority = 100 + (currentMatchingQty === 0 ? 15 : 5);
+        const existing = suggestions.get(targetId);
+        if (!existing || priority > existing.priority) {
+          suggestions.set(targetId, {
+            productId: targetId,
+            title: best?.title ?? item.fallbackTitle,
+            suggestedQty: item.qty,
+            currentQty: currentMatchingQty,
+            reason,
+            priority,
+            price: best?.price ?? item.fallbackPrice ?? null,
+            clubcardPrice: best?.clubcardPrice ?? null,
+            imageUrl: best?.imageUrl,
+          });
+        }
+        continue;
+      }
+
       if (isSuppressed(item.productId)) continue;
       const currentQty = opts.trolley.items[item.productId]?.qty ?? 0;
       if (currentQty >= item.qty) continue;
@@ -232,6 +287,7 @@ export function computeForgottenItems(opts: {
     if (currentQty > 0) continue;
 
     const p = byId.get(id);
+    if ((opts.hideMarketplace ?? true) && p && isMarketplaceProduct(p)) continue;
     const stat = opts.memory.stats[id];
     const lastAt = Math.max(stat?.lastBoughtAt ?? 0, p?.lastPurchasedAt ?? 0);
     if (!lastAt) continue;

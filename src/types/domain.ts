@@ -62,6 +62,8 @@ export interface ShoppingListItem {
   qty: number;
   fallbackTitle: string;
   fallbackPrice?: number | null;
+  genericQuery?: string;
+  pickCheapest?: boolean;
 }
 
 export interface ShoppingList {
@@ -186,6 +188,7 @@ export interface TescoNativeList {
 export interface ShopMemory {
   stats: Record<string, PurchaseStat>;
   snoozedUntil: Record<string, number>;
+  snoozedSwaps?: Record<string, number>;
   lastSnapshotDay: string | null;
   tescoLists: TescoNativeList[];
 }
@@ -193,6 +196,7 @@ export interface ShopMemory {
 export const EMPTY_SHOP_MEMORY: ShopMemory = {
   stats: {},
   snoozedUntil: {},
+  snoozedSwaps: {},
   lastSnapshotDay: null,
   tescoLists: [],
 };
@@ -207,4 +211,19 @@ export interface ForgottenSuggestion {
   price: number | null;
   clubcardPrice: number | null;
   imageUrl?: string;
+}
+
+export interface CheaperAlternative {
+  trolleyItemId: string;
+  trolleyItemTitle: string;
+  currentQty: number;
+  currentUnitPrice: number;
+  currentEffectivePrice: number | null;
+  unitLabel: string;
+  alternative: Product;
+  altUnitPrice: number;
+  altEffectivePrice: number | null;
+  savingsPct: number;
+  estSavingsPerPack: number | null;
+  isClubcardDeal: boolean;
 }

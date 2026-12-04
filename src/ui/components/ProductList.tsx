@@ -1,4 +1,5 @@
 import { Fragment } from 'preact';
+import type { ProductCheaperHint } from '../../storage/alternatives';
 import type { EnrichedProduct } from '../../storage/filtering';
 import type { PricePoint, ShoppingList } from '../../types/domain';
 import { formatGbp, formatTimeAgo, formatUnitPrice } from '../format';
@@ -10,6 +11,7 @@ interface ProductListProps {
   selectedIndex: number;
   expandedProductId: string | null;
   priceHistoryMap: Map<string, PricePoint[]>;
+  cheaperAltMap?: Map<string, ProductCheaperHint>;
   lists: ShoppingList[];
   onSelectIndex: (idx: number) => void;
   onToggleExpand: (productId: string) => void;
@@ -19,6 +21,7 @@ interface ProductListProps {
   onAddToList: (listId: string, product: EnrichedProduct) => void;
   onCreateListWithProduct: (name: string, product: EnrichedProduct) => void;
   onOpenListPicker: (product: EnrichedProduct) => void;
+  onFindCheaper?: (product: EnrichedProduct) => void;
 }
 
 export function ProductList({
@@ -27,6 +30,7 @@ export function ProductList({
   selectedIndex,
   expandedProductId,
   priceHistoryMap,
+  cheaperAltMap,
   lists,
   onSelectIndex,
   onToggleExpand,
@@ -36,6 +40,7 @@ export function ProductList({
   onAddToList,
   onCreateListWithProduct,
   onOpenListPicker,
+  onFindCheaper,
 }: ProductListProps) {
   if (products.length === 0) {
     return (
@@ -57,6 +62,25 @@ export function ProductList({
       return <span className="tfs-pill tfs-pill-drop">↓ {formatGbp(Math.abs(p.priceDelta))}</span>;
     }
     return <span className="tfs-pill tfs-pill-hike">↑ {formatGbp(p.priceDelta)}</span>;
+  };
+
+  const renderCheaperPill = (p: EnrichedProduct) => {
+    const hint = cheaperAltMap?.get(p.id);
+    if (!hint) return null;
+    return (
+      <button
+        type="button"
+        className="tfs-pill tfs-pill-drop"
+        style={{ border: 'none', cursor: 'pointer' }}
+        onClick={(e) => {
+          e.stopPropagation();
+          onFindCheaper?.(p);
+        }}
+        title={`Not cheapest! "${hint.alternative.title}" is ${formatGbp(hint.altUnitPrice)}/${hint.unitLabel} vs ${formatGbp(hint.currentUnitPrice)}/${hint.unitLabel}. Click to find all cheaper options.`}
+      >
+        💸 Cheaper alt −{hint.savingsPct}%
+      </button>
+    );
   };
 
   const renderStepper = (p: EnrichedProduct) => {
@@ -127,6 +151,7 @@ export function ProductList({
                     {Date.now() - p.lastSeenAt > 86_400_000 && (
                       <span className="tfs-pill tfs-pill-sponsored">Cached {formatTimeAgo(p.lastSeenAt)}</span>
                     )}
+                    {renderCheaperPill(p)}
                     {renderTrendPill(p)}
                   </div>
                 </div>
@@ -152,6 +177,19 @@ export function ProductList({
               <div className="tfs-card-footer">
                 {renderStepper(p)}
                 <div style={{ display: 'flex', gap: '4px' }}>
+                  {onFindCheaper && (
+                    <button
+                      type="button"
+                      className="tfs-btn"
+                      title="Find cheaper / competing brands sorted by lowest unit price"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onFindCheaper(p);
+                      }}
+                    >
+                      🔍 Cheaper
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="tfs-btn"
@@ -252,6 +290,7 @@ export function ProductList({
                             {p.meta.note.length > 26 ? '…' : ''}
                           </span>
                         )}
+                        {renderCheaperPill(p)}
                       </div>
                     </div>
                   </div>
@@ -276,6 +315,16 @@ export function ProductList({
                 <td>{renderStepper(p)}</td>
                 <td>
                   <div style={{ display: 'flex', gap: '4px' }} onClick={(e) => e.stopPropagation()}>
+                    {onFindCheaper && (
+                      <button
+                        type="button"
+                        className="tfs-btn"
+                        title="Find cheaper / competing brands sorted by lowest unit price"
+                        onClick={() => onFindCheaper(p)}
+                      >
+                        🔍 Cheaper
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="tfs-btn"

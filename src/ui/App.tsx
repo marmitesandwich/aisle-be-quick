@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
+  deriveGenericQuery,
+  findBestProductForGenericQuery,
+  findCheaperAlternativesForTrolley,
+  findCheaperAlternativesMap,
+} from '../storage/alternatives';
+import {
   isStale,
   normalizeSearchKey,
   recordQueryTimestamp,
@@ -10,11 +16,16 @@ import { type EnrichedProduct, filterAndSortProducts } from '../storage/filterin
 import {
   buildAutoUsualsList,
   computeForgottenItems,
+  countMatchingTrolleyQty,
   recordTrolleySnapshot,
 } from '../storage/usuals';
 import { TapBridge } from '../tesco/bridge';
 import { scrapeCurrentPageDom } from '../tesco/dom-scraper';
-import { computeTrolleyTotals } from '../tesco/normalizer';
+import {
+  computeTrolleyTotals,
+  isMarketplaceProduct,
+  isMarketplaceUrl,
+} from '../tesco/normalizer';
 import { type QueueStateSnapshot, TrolleyMutationQueue } from '../tesco/queue';
 import {
   DEFAULT_SETTINGS,
@@ -23,6 +34,7 @@ import {
   EMPTY_TROLLEY,
   type CacheSyncMeta,
   type CapturedOp,
+  type CheaperAlternative,
   type ForgottenSuggestion,
   type ItemMeta,
   type PricePoint,
@@ -184,6 +196,7 @@ export function App({ initialToggleRegister }: AppProps) {
   const [hideMarketplace, setHideMarketplace] = useState<boolean>(DEFAULT_SETTINGS.hideMarketplace);
   const [hideHidden, setHideHidden] = useState<boolean>(DEFAULT_SETTINGS.hideHiddenItems);
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
+  const [dealsChecking, setDealsChecking] = useState(false);
   const [hideOutOfStock, setHideOutOfStock] = useState<boolean>(DEFAULT_SETTINGS.hideOutOfStock);
   const [clubcardOnly, setClubcardOnly] = useState<boolean>(DEFAULT_SETTINGS.clubcardOnly);
   const [density, setDensity] = useState<'table' | 'grid'>(DEFAULT_SETTINGS.density);
@@ -411,19 +424,34 @@ export function App({ initialToggleRegister }: AppProps) {
     [products]
   );
 
-  const forgottenItems = useMemo(() => {
-    const hiddenIds = new Set<string>();
+  const hiddenIds = useMemo(() => {
+    const set = new Set<string>();
     for (const [id, meta] of itemMetaMap.entries()) {
-      if (meta.hidden) hiddenIds.add(id);
+      if (meta.hidden) set.add(id);
     }
+    return set;
+  }, [itemMetaMap]);
+
+  const forgottenItems = useMemo(() => {
     return computeForgottenItems({
       lists,
       products,
       memory: shopMemory,
       trolley,
       hiddenIds,
+      hideMarketplace,
     });
-  }, [lists, products, shopMemory, trolley, itemMetaMap]);
+  }, [lists, products, shopMemory, trolley, hiddenIds, hideMarketplace]);
+
+  const cheaperAlternatives = useMemo(() => {
+    return findCheaperAlternativesForTrolley({
+      trolley,
+      products,
+      hiddenIds,
+      snoozedSwaps: shopMemory.snoozedSwaps,
+      hideMarketplace,
+    });
+  }, [trolley, products, hiddenIds, shopMemory.snoozedSwaps, hideMarketplace]);
 
   const displayedProducts = useMemo(() => {
     const activeKey = normalizeSearchKey(searchQuery);
@@ -436,11 +464,30 @@ export function App({ initialToggleRegister }: AppProps) {
       liveResults.key === activeKey
     ) {
       const merged = new Map<string, Product>();
-      for (const p of liveResults.products) merged.set(p.id, p);
+      for (const p of liveResults.products) {
+        const cached = productsById.get(p.id);
+        merged.set(p.id, {
+          ...p,
+          isMarketplace:
+            p.isMarketplace ||
+            cached?.isMarketplace ||
+            isMarketplaceUrl(p.imageUrl ?? cached?.imageUrl) ||
+            isMarketplaceUrl(p.productUrl ?? cached?.productUrl)
+              ? true
+              : p.isMarketplace,
+          sellerName: p.sellerName ?? cached?.sellerName,
+        });
+      }
       for (const p of products) {
         if (merged.has(p.id)) continue;
         // Skip legacy pre-feature cached products lacking Marketplace metadata when hiding Marketplace
-        if (hideMarketplace && liveResults.products.length > 0 && p.isMarketplace === undefined) {
+        if (
+          hideMarketplace &&
+          liveResults.products.length > 0 &&
+          p.isMarketplace === undefined &&
+          !isMarketplaceProduct(p) &&
+          !(p.imageUrl && /\/media\/ghs\//i.test(p.imageUrl))
+        ) {
           continue;
         }
         merged.set(p.id, p);
@@ -467,6 +514,7 @@ export function App({ initialToggleRegister }: AppProps) {
     searchMode,
     liveResults,
     products,
+    productsById,
     searchQuery,
     hideSponsored,
     hideMarketplace,
@@ -479,6 +527,11 @@ export function App({ initialToggleRegister }: AppProps) {
     priceHistoryMap,
     trolley,
   ]);
+
+  const visibleCheaperAltMap = useMemo(
+    () => findCheaperAlternativesMap(displayedProducts, products, hiddenIds, hideMarketplace),
+    [displayedProducts, products, hiddenIds, hideMarketplace]
+  );
 
   // Actions
   const handleRunLiveSearch = async (
@@ -966,11 +1019,184 @@ export function App({ initialToggleRegister }: AppProps) {
     );
   };
 
+  const handleSwapAlternative = (alt: CheaperAlternative) => {
+    const currentItem = trolley.items[alt.trolleyItemId];
+    if (currentItem) {
+      handleChangeProductQty(currentItem, 0);
+    }
+    handleChangeProductQty(alt.alternative, alt.currentQty);
+    showToast(`Swapped to ${alt.alternative.title} (save ~${alt.savingsPct}%).`);
+  };
+
+  const handleSnoozeSwap = (trolleyItemId: string) => {
+    const fiveDaysMs = 5 * 86_400_000;
+    updateShopMemory((prev) => ({
+      ...prev,
+      snoozedSwaps: {
+        ...(prev.snoozedSwaps ?? {}),
+        [trolleyItemId]: Date.now() + fiveDaysMs,
+      },
+    }));
+    showToast('Kept your choice (snoozed swap for 5 days).');
+  };
+
+  const handleCheckLiveDeals = async () => {
+    if (!bridgeRef.current || !dbRef.current || dealsChecking) return;
+    const activeTrolleyItems = Object.values(trolley.items).filter((i) => i.qty > 0);
+    if (activeTrolleyItems.length === 0) return;
+
+    const queries: string[] = [];
+    const seen = new Set<string>();
+    for (const item of activeTrolleyItems) {
+      const prod = productsById.get(item.productId);
+      const q = deriveGenericQuery(item.title, prod?.brand);
+      if (q.length >= 3 && !seen.has(q)) {
+        seen.add(q);
+        queries.push(q);
+      }
+      if (queries.length >= 5) break;
+    }
+    if (queries.length === 0) {
+      showToast('No comparable trolley items to scan.');
+      return;
+    }
+
+    setDealsChecking(true);
+    let latestProducts = products;
+    try {
+      for (let i = 0; i < queries.length; i += 1) {
+        const q = queries[i];
+        setRefreshStatus(`Checking live deals ${i + 1}/${queries.length}: "${q}"…`);
+        try {
+          const res = await bridgeRef.current.call<{ products: Product[] }>('REPLAY_SEARCH', {
+            query: q,
+            page: 1,
+            count: 24,
+          });
+          if (res.products && res.products.length > 0) {
+            const updated = await dbRef.current.upsertProducts(res.products);
+            latestProducts = updated.products;
+            productsByIdRef.current = new Map(latestProducts.map((p) => [p.id, p]));
+            setProducts(latestProducts);
+            setPriceHistoryMap(updated.priceHistoryMap);
+          }
+        } catch {
+          // Skip individual query errors cleanly
+        }
+        if (i < queries.length - 1) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      const nextAlts = findCheaperAlternativesForTrolley({
+        trolley,
+        products: latestProducts,
+        hiddenIds,
+        snoozedSwaps: shopMemory.snoozedSwaps,
+        hideMarketplace,
+      });
+      showToast(
+        nextAlts.length > 0
+          ? `Scanned ${queries.length} staples — found ${nextAlts.length} cheaper alternatives!`
+          : `Scanned ${queries.length} staples — your trolley already has the best deals.`
+      );
+    } finally {
+      setRefreshStatus(null);
+      setDealsChecking(false);
+    }
+  };
+
+  const handleAddGenericToList = async (listId: string, genericQuery: string) => {
+    if (!dbRef.current) return;
+    const target = lists.find((l) => l.id === listId);
+    if (!target) return;
+    const normQuery = genericQuery.trim().toLowerCase();
+    const id = `generic:${normQuery}`;
+    const existing = target.items.find((i) => i.productId === id);
+    const updatedItems = existing
+      ? target.items.map((i) => (i.productId === id ? { ...i, qty: i.qty + 1 } : i))
+      : [
+          ...target.items,
+          {
+            productId: id,
+            qty: 1,
+            fallbackTitle: normQuery,
+            genericQuery: normQuery,
+            pickCheapest: true,
+          },
+        ];
+    const updated: ShoppingList = {
+      ...target,
+      items: updatedItems,
+      updatedAt: Date.now(),
+    };
+    await dbRef.current.saveList(updated);
+    setLists((prev) => prev.map((l) => (l.id === listId ? updated : l)));
+    showToast(`Added flexible "${normQuery}" to "${target.name}".`);
+  };
+
+  const handleToggleItemFlexible = async (
+    listId: string,
+    item: ShoppingListItem,
+    resolvedProduct: Product | null
+  ) => {
+    if (!dbRef.current) return;
+    const target = lists.find((l) => l.id === listId);
+    if (!target) return;
+
+    const isCurrentlyFlexible = Boolean(item.pickCheapest && item.genericQuery);
+    let nextItem: ShoppingListItem;
+    if (isCurrentlyFlexible) {
+      if (!resolvedProduct) {
+        showToast('No cached product to pin yet — search once first.');
+        return;
+      }
+      nextItem = {
+        productId: resolvedProduct.id,
+        qty: item.qty,
+        fallbackTitle: resolvedProduct.title,
+        fallbackPrice: resolvedProduct.clubcardPrice ?? resolvedProduct.price,
+      };
+    } else {
+      const q =
+        deriveGenericQuery(resolvedProduct?.title ?? item.fallbackTitle, resolvedProduct?.brand) ||
+        item.fallbackTitle.toLowerCase();
+      nextItem = {
+        productId: `generic:${q}`,
+        qty: item.qty,
+        fallbackTitle: q,
+        fallbackPrice: resolvedProduct?.clubcardPrice ?? resolvedProduct?.price ?? item.fallbackPrice,
+        genericQuery: q,
+        pickCheapest: true,
+      };
+    }
+
+    const updated: ShoppingList = {
+      ...target,
+      items: target.items.map((i) => (i.productId === item.productId ? nextItem : i)),
+      updatedAt: Date.now(),
+    };
+    await dbRef.current.saveList(updated);
+    setLists((prev) => prev.map((l) => (l.id === listId ? updated : l)));
+    showToast(isCurrentlyFlexible ? 'Pinned item to specific brand.' : `Made flexible ("${nextItem.genericQuery}").`);
+  };
+
+  const handleFindCheaper = (item: { title: string; brand?: string }) => {
+    const q = deriveGenericQuery(item.title, item.brand) || item.title.trim();
+    if (!q) return;
+    setActiveTab('search');
+    setSearchMode('auto');
+    setSortMode('unit_price_asc');
+    setSearchQuery(q);
+    setSelectedIndex(0);
+    void handleRunLiveSearch(q);
+  };
+
   const handleCheckoutClick = () => {
     if (trolley.totalCount > 0) {
       updateShopMemory((mem) => recordTrolleySnapshot(mem, trolley));
     }
-    if (forgottenItems.length > 0) {
+    if (forgottenItems.length > 0 || cheaperAlternatives.length > 0) {
       setCheckoutPromptOpen(true);
       return;
     }
@@ -1005,6 +1231,24 @@ export function App({ initialToggleRegister }: AppProps) {
   const handleAddAllListToTrolley = (list: ShoppingList, mode: 'add' | 'ensure_min') => {
     let queued = 0;
     for (const item of list.items) {
+      if (item.pickCheapest && item.genericQuery) {
+        const best = findBestProductForGenericQuery(
+          item.genericQuery,
+          products,
+          hiddenIds,
+          hideMarketplace
+        );
+        if (!best) continue;
+        const matchingQty = countMatchingTrolleyQty(trolley, item.genericQuery, productsById);
+        const existingTargetQty = trolley.items[best.id]?.qty ?? 0;
+        const neededDelta =
+          mode === 'ensure_min' ? Math.max(0, item.qty - matchingQty) : item.qty;
+        if (neededDelta <= 0) continue;
+        queued += 1;
+        handleChangeProductQty(best, existingTargetQty + neededDelta);
+        continue;
+      }
+
       const p = productsById.get(item.productId);
       const currentQty = trolley.items[item.productId]?.qty ?? 0;
       const targetQty =
@@ -1035,14 +1279,19 @@ export function App({ initialToggleRegister }: AppProps) {
 
   const handleUpdateSettings = async (patch: Partial<ShimSettings>) => {
     if (!dbRef.current) return;
-    const next = { ...settings, ...patch };
-    setSettings(next);
+    let nextSettings: ShimSettings | null = null;
+    setSettings((prev) => {
+      nextSettings = { ...prev, ...patch };
+      return nextSettings;
+    });
     if (patch.hideSponsored !== undefined) setHideSponsored(patch.hideSponsored);
     if (patch.hideMarketplace !== undefined) setHideMarketplace(patch.hideMarketplace);
     if (patch.queueDelayMs !== undefined && queueRef.current) {
       queueRef.current.setDelayMs(patch.queueDelayMs);
     }
-    await dbRef.current.saveSettings(next);
+    if (nextSettings) {
+      await dbRef.current.saveSettings(nextSettings);
+    }
   };
 
   // Global keyboard shortcuts (Shadow DOM safe via composedPath)
@@ -1342,13 +1591,6 @@ export function App({ initialToggleRegister }: AppProps) {
                   const next = !hideMarketplace;
                   setHideMarketplace(next);
                   void handleUpdateSettings({ hideMarketplace: next });
-                  if (
-                    next &&
-                    searchQuery.trim().length >= 2 &&
-                    products.some((p) => p.isMarketplace === undefined)
-                  ) {
-                    void handleRunLiveSearch(searchQuery);
-                  }
                 }}
                 title="Hide third-party Tesco Marketplace items (MPProduct)"
               >
@@ -1405,6 +1647,7 @@ export function App({ initialToggleRegister }: AppProps) {
                 selectedIndex={selectedIndex}
                 expandedProductId={expandedProductId}
                 priceHistoryMap={priceHistoryMap}
+                cheaperAltMap={visibleCheaperAltMap}
                 lists={lists}
                 onSelectIndex={setSelectedIndex}
                 onToggleExpand={(id) =>
@@ -1418,6 +1661,7 @@ export function App({ initialToggleRegister }: AppProps) {
                   void handleCreateList(name, product)
                 }
                 onOpenListPicker={(product) => setListPickerProduct(product)}
+                onFindCheaper={handleFindCheaper}
               />
             )}
 
@@ -1426,6 +1670,8 @@ export function App({ initialToggleRegister }: AppProps) {
                 lists={lists}
                 products={products}
                 productsById={productsById}
+                hiddenIds={hiddenIds}
+                hideMarketplace={hideMarketplace}
                 trolley={trolley}
                 tescoLists={shopMemory.tescoLists}
                 onCreateList={(name) => void handleCreateList(name)}
@@ -1448,6 +1694,10 @@ export function App({ initialToggleRegister }: AppProps) {
                   showToast('Deleted list.');
                 }}
                 onAddProductToList={(listId, product) => void handleAddToList(listId, product)}
+                onAddGenericToList={(listId, query) => void handleAddGenericToList(listId, query)}
+                onToggleItemFlexible={(listId, item, resolved) =>
+                  void handleToggleItemFlexible(listId, item, resolved)
+                }
                 onUpdateListItemQty={(listId, productId, qty) => {
                   const target = lists.find((l) => l.id === listId);
                   if (!target || !dbRef.current) return;
@@ -1474,6 +1724,7 @@ export function App({ initialToggleRegister }: AppProps) {
                 }}
                 onAddAllToTrolley={handleAddAllListToTrolley}
                 onChangeTrolleyQty={(prod, nextQty) => handleChangeProductQty(prod, nextQty)}
+                onFindCheaper={handleFindCheaper}
               />
             )}
 
@@ -1538,11 +1789,18 @@ export function App({ initialToggleRegister }: AppProps) {
 
         <TrolleySidebar
           trolley={trolley}
+          productsById={productsById}
           queueState={queueState}
           forgottenItems={forgottenItems}
+          cheaperAlternatives={cheaperAlternatives}
+          dealsChecking={dealsChecking}
           onChangeQty={(item, qty) => handleChangeProductQty(item, qty)}
           onAddForgotten={handleAddForgotten}
           onSnoozeForgotten={handleSnoozeForgotten}
+          onSwapAlternative={handleSwapAlternative}
+          onSnoozeSwap={handleSnoozeSwap}
+          onFindCheaper={handleFindCheaper}
+          onCheckLiveDeals={() => void handleCheckLiveDeals()}
           onRefreshTrolley={() => void handleRefreshTrolley()}
           onSaveAsList={() => void handleSaveTrolleyAsList()}
           onStartCalibration={() => {
@@ -1559,46 +1817,113 @@ export function App({ initialToggleRegister }: AppProps) {
 
       {checkoutPromptOpen && (
         <div className="tfs-modal-backdrop" onClick={() => setCheckoutPromptOpen(false)}>
-          <div className="tfs-modal" style={{ width: 'min(520px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
-            <h3 className="tfs-panel-title">Before You Checkout — Did You Forget?</h3>
-            <div style={{ fontSize: '12px', color: '#475569', marginBottom: '10px' }}>
-              These items from your recurring checklists or usual purchase cycle aren&apos;t in your trolley yet:
+          <div className="tfs-modal" style={{ width: 'min(580px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+              <h3 className="tfs-panel-title" style={{ margin: 0 }}>Before You Checkout</h3>
+              <button
+                type="button"
+                className="tfs-btn"
+                disabled={dealsChecking}
+                onClick={() => void handleCheckLiveDeals()}
+              >
+                {dealsChecking ? 'Checking…' : '🔍 Check Live Deals'}
+              </button>
             </div>
-            <div style={{ maxHeight: '260px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '14px' }}>
-              {forgottenItems.map((sug) => (
-                <div
-                  key={sug.productId}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '8px',
-                    padding: '6px 8px',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: '6px',
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="tfs-prod-title">{sug.title}</div>
-                    <div style={{ fontSize: '11px', color: '#92400e' }}>{sug.reason}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="tfs-btn tfs-btn-primary"
-                    onClick={() => handleAddForgotten(sug)}
-                  >
-                    + Add {sug.suggestedQty - sug.currentQty}
-                  </button>
-                  <button
-                    type="button"
-                    className="tfs-btn"
-                    onClick={() => handleSnoozeForgotten(sug.productId)}
-                  >
-                    Snooze
-                  </button>
+
+            {cheaperAlternatives.length > 0 && (
+              <div style={{ marginBottom: '12px' }}>
+                <div style={{ fontWeight: 800, fontSize: '12.5px', color: '#166534', marginBottom: '6px' }}>
+                  💰 Switch &amp; Save ({cheaperAlternatives.length} cheaper alternatives found)
                 </div>
-              ))}
-            </div>
+                <div style={{ maxHeight: '190px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {cheaperAlternatives.map((alt) => (
+                    <div
+                      key={alt.trolleyItemId}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '6px 8px',
+                        border: '1px solid #bbf7d0',
+                        background: '#f0fdf4',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="tfs-prod-title">
+                          {alt.trolleyItemTitle} → {alt.alternative.title}
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#166534' }}>
+                          £{alt.currentUnitPrice.toFixed(2)}/{alt.unitLabel} →{' '}
+                          <strong>£{alt.altUnitPrice.toFixed(2)}/{alt.unitLabel}</strong> (−{alt.savingsPct}%
+                          {alt.isClubcardDeal ? ' · Clubcard' : ''})
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="tfs-btn tfs-btn-primary"
+                        style={{ background: '#15803d', borderColor: '#15803d' }}
+                        onClick={() => handleSwapAlternative(alt)}
+                      >
+                        ⇄ Swap
+                      </button>
+                      <button
+                        type="button"
+                        className="tfs-btn"
+                        onClick={() => handleSnoozeSwap(alt.trolleyItemId)}
+                      >
+                        Keep Mine
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {forgottenItems.length > 0 && (
+              <div style={{ marginBottom: '14px' }}>
+                <div style={{ fontWeight: 800, fontSize: '12.5px', color: '#92400e', marginBottom: '6px' }}>
+                  📋 Did You Forget? ({forgottenItems.length})
+                </div>
+                <div style={{ maxHeight: '200px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {forgottenItems.map((sug) => (
+                    <div
+                      key={sug.productId}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '6px 8px',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="tfs-prod-title">{sug.title}</div>
+                        <div style={{ fontSize: '11px', color: '#92400e' }}>{sug.reason}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="tfs-btn tfs-btn-primary"
+                        onClick={() => handleAddForgotten(sug)}
+                      >
+                        + Add {sug.suggestedQty - sug.currentQty}
+                      </button>
+                      <button
+                        type="button"
+                        className="tfs-btn"
+                        onClick={() => handleSnoozeForgotten(sug.productId)}
+                      >
+                        Snooze
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
               <button
                 type="button"

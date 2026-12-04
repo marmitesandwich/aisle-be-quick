@@ -393,6 +393,30 @@
   flex-shrink: 0;
 }
 
+.tfs-thumb-sm {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  flex-shrink: 0;
+}
+
+.tfs-thumb-sm-placeholder {
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
 .tfs-prod-title {
   font-weight: 600;
   color: #0f172a;
