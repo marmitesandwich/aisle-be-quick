@@ -1,0 +1,183 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyOperation,
+  extractClubcardFromPromotions,
+  extractFromHtmlDocument,
+  extractProductsFromPayload,
+  extractTrolleyFromPayload,
+  parsePrice,
+  parseUnitPrice,
+} from '../src/tesco/normalizer';
+
+describe('price and unit price parsing', () => {
+  it('parses pounds, pence, numbers, and objects', () => {
+    expect(parsePrice(1.75)).toBe(1.75);
+    expect(parsePrice('£2.40')).toBe(2.4);
+    expect(parsePrice('75p')).toBe(0.75);
+    expect(parsePrice({ actual: 3.1 })).toBe(3.1);
+    expect(parsePrice(null)).toBeNull();
+  });
+
+  it('parses unit prices with unit of measure', () => {
+    expect(parseUnitPrice('£2.50/kg')).toEqual({ unitPrice: 2.5, unitOfMeasure: 'kg' });
+    expect(parseUnitPrice('35p/100g')).toEqual({ unitPrice: 0.35, unitOfMeasure: '100g' });
+    expect(parseUnitPrice(1.2, 'litre')).toEqual({ unitPrice: 1.2, unitOfMeasure: 'litre' });
+  });
+
+  it('extracts Clubcard price from promotions', () => {
+    const res = extractClubcardFromPromotions([
+      { promotionType: 'Multibuy', offerText: 'Any 2 for £3' },
+      {
+        isClubcard: true,
+        offerText: '£1.50 Clubcard Price',
+        price: { afterDiscount: 1.5 },
+      },
+    ]);
+    expect(res).toEqual({
+      clubcardPrice: 1.5,
+      clubcardOfferText: '£1.50 Clubcard Price',
+    });
+  });
+});
+
+describe('payload extraction', () => {
+  it('extracts GraphQL search results, sponsored flags, and Clubcard pricing', () => {
+    const payload = {
+      data: {
+        search: {
+          results: [
+            {
+              node: {
+                id: '254656543',
+                tpnb: '050123456',
+                tpnc: '254656543',
+                title: 'Tesco British Semi Skimmed Milk 2.272L',
+                brandName: 'Tesco',
+                aisleName: 'Fresh Milk',
+                price: {
+                  actual: 1.65,
+                  unitPrice: 0.73,
+                  unitOfMeasure: 'litre',
+                },
+                promotions: [
+                  {
+                    offerText: '£1.40 Clubcard Price',
+                  },
+                ],
+                isSponsored: false,
+                isForSale: true,
+              },
+            },
+            {
+              adId: 'ad-99',
+              mediaType: 'SPONSORED',
+              product: {
+                tpnc: '300112233',
+                title: 'Sponsored Oat Drink 1L',
+                price: { actual: 2.1, unitPrice: 2.1, unitOfMeasure: 'litre' },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const products = extractProductsFromPayload(payload, { source: 'graphql' });
+    expect(products).toHaveLength(2);
+    expect(products[0]).toMatchObject({
+      id: '254656543',
+      title: 'Tesco British Semi Skimmed Milk 2.272L',
+      price: 1.65,
+      clubcardPrice: 1.4,
+      unitPrice: 0.73,
+      unitOfMeasure: 'litre',
+      aisle: 'Fresh Milk',
+      isSponsored: false,
+      available: true,
+    });
+    expect(products[1]).toMatchObject({
+      id: '300112233',
+      isSponsored: true,
+    });
+  });
+
+  it('extracts trolley state and computes Clubcard savings', () => {
+    const payload = {
+      data: {
+        basket: {
+          basketId: 'b-1',
+          items: [
+            {
+              quantity: 2,
+              product: {
+                tpnc: '111222',
+                title: 'Heinz Beans 415g',
+                price: { actual: 1.4 },
+                promotions: [{ isClubcard: true, offerText: '£1.00 Clubcard Price' }],
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const trolley = extractTrolleyFromPayload(payload);
+    expect(trolley).not.toBeNull();
+    expect(trolley?.totalCount).toBe(2);
+    expect(trolley?.subtotal).toBe(2);
+    expect(trolley?.clubcardSavings).toBe(0.8);
+    expect(trolley?.items['111222']?.qty).toBe(2);
+  });
+
+  it('extracts products from SSR __NEXT_DATA__ HTML', () => {
+    const html = `<!doctype html><html><head></head><body>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"items":[{"tpnc":"999888","title":"Tesco Bananas 5 Pack","price":0.78,"unitPrice":"15.6p/each"}]}}}
+      </script>
+    </body></html>`;
+
+    const res = extractFromHtmlDocument(html);
+    expect(res.products).toHaveLength(1);
+    expect(res.products[0]).toMatchObject({
+      id: '999888',
+      title: 'Tesco Bananas 5 Pack',
+      price: 0.78,
+      unitPrice: 0.16,
+      unitOfMeasure: 'each',
+    });
+  });
+
+  it('classifies GraphQL operations accurately', () => {
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/graphql',
+        'POST',
+        JSON.stringify({ operationName: 'SearchProducts', variables: { query: 'milk' } })
+      ).role
+    ).toBe('search');
+
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/graphql',
+        'POST',
+        JSON.stringify({ operationName: 'GetFavourites', variables: { page: 1 } })
+      ).role
+    ).toBe('favourites');
+
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/graphql',
+        'POST',
+        JSON.stringify({ operationName: 'UpdateBasketItem', variables: { newValue: 3 } })
+      ).role
+    ).toBe('basket_mutate');
+
+    expect(
+      classifyOperation(
+        'https://xapi.tesco.com/graphql',
+        'POST',
+        JSON.stringify({ operationName: 'GetBasket', variables: {} })
+      ).role
+    ).toBe('basket_get');
+  });
+});
