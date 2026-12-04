@@ -261,7 +261,7 @@ describe('request replay', () => {
         },
         {
           operationName: 'GetFavourites',
-          variables: { page: 1, count: 50 },
+          variables: { page: 1, count: 50, includePurchaseInfo: false },
           query: 'query GetFavourites { favourites { productItems { id } } }',
         },
         {
@@ -280,6 +280,6 @@ describe('request replay', () => {
     const parsed = JSON.parse(replayed!.body!);
     expect(parsed).toHaveLength(1);
     expect(parsed[0].operationName).toBe('GetFavourites');
-    expect(parsed[0].variables).toEqual({ page: 2, count: 50 });
+    expect(parsed[0].variables).toEqual({ page: 2, count: 50, includePurchaseInfo: true });
   });
 });

@@ -4,6 +4,7 @@ import {
   extractClubcardFromPromotions,
   extractFromHtmlDocument,
   extractProductsFromPayload,
+  extractTescoListsFromPayload,
   extractTrolleyFromPayload,
   parsePrice,
   parseUnitPrice,
@@ -525,5 +526,46 @@ describe('payload extraction', () => {
 
     const products = extractProductsFromPayload(payload);
     expect(products.map((p) => p.id)).toEqual(['321548190']);
+  });
+
+  it('extracts additionalProductInfo.lastPurchaseDate and GetCustomShoppingLists', () => {
+    const payload = [
+      {
+        data: {
+          getShoppingLists: {
+            shoppingLists: [
+              {
+                id: 'list-1',
+                name: 'My List',
+                items: [{ id: '87797571', item: { id: '305987407', tpnb: '87797571' } }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        data: {
+          favourites: {
+            productItems: [
+              {
+                id: '305987407',
+                tpnc: '305987407',
+                title: 'Tesco Oat Milk 1L',
+                price: { actual: 1.5 },
+                additionalProductInfo: { lastPurchaseDate: '2026-11-28T10:00:00Z' },
+              },
+            ],
+          },
+        },
+      },
+    ];
+
+    const products = extractProductsFromPayload(payload, { isFavourites: true });
+    expect(products[0].lastPurchasedAt).toBe(Date.parse('2026-11-28T10:00:00Z'));
+
+    const tescoLists = extractTescoListsFromPayload(payload);
+    expect(tescoLists).toEqual([
+      { id: 'list-1', name: 'My List', productIds: ['305987407'] },
+    ]);
   });
 });

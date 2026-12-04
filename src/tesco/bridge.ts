@@ -1,4 +1,4 @@
-import type { CapturedOp, Product, TrolleyState } from '../types/domain';
+import type { CapturedOp, Product, TescoNativeList, TrolleyState } from '../types/domain';
 
 export const BRIDGE_MAIN_SOURCE = 'tesco-shim-main';
 export const BRIDGE_UI_SOURCE = 'tesco-shim-ui';
@@ -18,6 +18,7 @@ export interface TapCapturedPayload {
   products: Product[];
   trolley: TrolleyState | null;
   isFavourites: boolean;
+  tescoLists?: TescoNativeList[];
 }
 
 export interface BridgeMessageFromMain {

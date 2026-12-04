@@ -7,6 +7,11 @@ import {
 } from '../storage/cache-policy';
 import { ShimDatabase } from '../storage/db';
 import { type EnrichedProduct, filterAndSortProducts } from '../storage/filtering';
+import {
+  buildAutoUsualsList,
+  computeForgottenItems,
+  recordTrolleySnapshot,
+} from '../storage/usuals';
 import { TapBridge } from '../tesco/bridge';
 import { scrapeCurrentPageDom } from '../tesco/dom-scraper';
 import { computeTrolleyTotals } from '../tesco/normalizer';
@@ -14,15 +19,20 @@ import { type QueueStateSnapshot, TrolleyMutationQueue } from '../tesco/queue';
 import {
   DEFAULT_SETTINGS,
   EMPTY_CACHE_META,
+  EMPTY_SHOP_MEMORY,
   EMPTY_TROLLEY,
   type CacheSyncMeta,
   type CapturedOp,
+  type ForgottenSuggestion,
   type ItemMeta,
   type PricePoint,
   type Product,
   type ShimSettings,
+  type ShopMemory,
   type ShoppingList,
+  type ShoppingListItem,
   type SortMode,
+  type TescoNativeList,
   type TrolleyItem,
   type TrolleyState,
 } from '../types/domain';
@@ -132,6 +142,18 @@ export function App({ initialToggleRegister }: AppProps) {
   const [itemMetaMap, setItemMetaMap] = useState<Map<string, ItemMeta>>(new Map());
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [trolley, setTrolley] = useState<TrolleyState>(EMPTY_TROLLEY);
+  const [shopMemory, setShopMemory] = useState<ShopMemory>(EMPTY_SHOP_MEMORY);
+  const [checkoutPromptOpen, setCheckoutPromptOpen] = useState(false);
+
+  const updateShopMemory = (updater: (prev: ShopMemory) => ShopMemory) => {
+    setShopMemory((prev) => {
+      const next = updater(prev);
+      if (next !== prev && dbRef.current) {
+        void dbRef.current.saveShopMemory(next);
+      }
+      return next;
+    });
+  };
 
   const applyTrolleyUpdate = (
     incoming: TrolleyState,
@@ -142,6 +164,9 @@ export function App({ initialToggleRegister }: AppProps) {
       const enriched = enrichTrolleyWithCatalog(incoming, prev, catalog);
       if (dbRef.current) {
         void dbRef.current.saveTrolley(enriched);
+      }
+      if (incoming.hasServerTotals && enriched.totalCount > 0) {
+        updateShopMemory((mem) => recordTrolleySnapshot(mem, enriched));
       }
       return enriched;
     });
@@ -250,6 +275,18 @@ export function App({ initialToggleRegister }: AppProps) {
       if (payload.isFavourites && payload.products.length > 0) {
         updateCacheMeta((prev) => ({ ...prev, lastFavouritesSyncAt: Date.now() }));
       }
+      if (payload.tescoLists && payload.tescoLists.length > 0) {
+        updateShopMemory((prev) => {
+          const merged = new Map(prev.tescoLists.map((l) => [l.id, l]));
+          for (const tl of payload.tescoLists!) {
+            const existing = merged.get(tl.id);
+            if (!existing || tl.productIds.length >= existing.productIds.length) {
+              merged.set(tl.id, tl);
+            }
+          }
+          return { ...prev, tescoLists: Array.from(merged.values()) };
+        });
+      }
 
       if (payload.op.role === 'basket_mutate') {
         setCalibrating((wasCalibrating) => {
@@ -273,6 +310,7 @@ export function App({ initialToggleRegister }: AppProps) {
         storedOps,
         storedSettings,
         storedCacheMeta,
+        storedMemory,
       ] = await Promise.all([
         db.getAllProducts(),
         db.getPriceHistoryMap(),
@@ -282,6 +320,7 @@ export function App({ initialToggleRegister }: AppProps) {
         db.getCapturedOps(),
         db.getSettings(),
         db.getCacheMeta(),
+        db.getShopMemory(),
       ]);
 
       const protectedIds = new Set<string>();
@@ -290,6 +329,7 @@ export function App({ initialToggleRegister }: AppProps) {
       }
       for (const id of storedMeta.keys()) protectedIds.add(id);
       for (const id of Object.keys(storedTrolley.items)) protectedIds.add(id);
+      for (const id of Object.keys(storedMemory.stats)) protectedIds.add(id);
 
       const prunedCount = await db.pruneStaleProducts(protectedIds, storedSettings.pruneAfterDays);
       const effectiveProducts =
@@ -299,6 +339,7 @@ export function App({ initialToggleRegister }: AppProps) {
       productsByIdRef.current = bootCatalog;
       cacheMetaRef.current = storedCacheMeta;
       setCacheMeta(storedCacheMeta);
+      setShopMemory(storedMemory);
       setProducts(effectiveProducts);
       setPriceHistoryMap(storedHistory);
       setItemMetaMap(storedMeta);
@@ -366,6 +407,20 @@ export function App({ initialToggleRegister }: AppProps) {
     () => products.filter((p) => p.isFavourite).length,
     [products]
   );
+
+  const forgottenItems = useMemo(() => {
+    const hiddenIds = new Set<string>();
+    for (const [id, meta] of itemMetaMap.entries()) {
+      if (meta.hidden) hiddenIds.add(id);
+    }
+    return computeForgottenItems({
+      lists,
+      products,
+      memory: shopMemory,
+      trolley,
+      hiddenIds,
+    });
+  }, [lists, products, shopMemory, trolley, itemMetaMap]);
 
   const displayedProducts = useMemo(() => {
     const activeKey = normalizeSearchKey(searchQuery);
@@ -712,7 +767,10 @@ export function App({ initialToggleRegister }: AppProps) {
     showToast(`Created list "${name}".`);
   };
 
-  const handleAddToList = async (listId: string, product: EnrichedProduct) => {
+  const handleAddToList = async (
+    listId: string,
+    product: { id: string; title: string; price: number | null; clubcardPrice: number | null }
+  ) => {
     if (!dbRef.current) return;
     const target = lists.find((l) => l.id === listId);
     if (!target) return;
@@ -728,7 +786,7 @@ export function App({ initialToggleRegister }: AppProps) {
             productId: product.id,
             qty: 1,
             fallbackTitle: product.title,
-            fallbackPrice: product.effectivePrice,
+            fallbackPrice: product.clubcardPrice ?? product.price,
           },
         ];
 
@@ -740,6 +798,130 @@ export function App({ initialToggleRegister }: AppProps) {
     await dbRef.current.saveList(updated);
     setLists((prev) => prev.map((l) => (l.id === listId ? updated : l)));
     showToast(`Added "${product.title}" to "${target.name}".`);
+  };
+
+  const handleCreateListWithItems = async (
+    name: string,
+    items: ShoppingListItem[],
+    opts?: { isRecurring?: boolean; cadenceDays?: number }
+  ) => {
+    if (!dbRef.current) return;
+    const now = Date.now();
+    const list: ShoppingList = {
+      id: `list-${now}`,
+      name,
+      items,
+      isRecurring: opts?.isRecurring,
+      cadenceDays: opts?.cadenceDays,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await dbRef.current.saveList(list);
+    setLists((prev) => [list, ...prev]);
+    setActiveTab('lists');
+    showToast(`Created "${name}" (${items.length} items).`);
+  };
+
+  const handleAutoBuildUsuals = async () => {
+    if (!dbRef.current) return;
+    const existingAuto = lists.find((l) => l.id === 'auto-usuals' || l.autoGenerated);
+    const built = buildAutoUsualsList(products, shopMemory, trolley, existingAuto);
+    if (built.items.length === 0) {
+      showToast('No favourites or shop history cached yet — click ↻ Refresh first.');
+      return;
+    }
+    await dbRef.current.saveList(built);
+    setLists((prev) => {
+      const hasExisting = prev.some((l) => l.id === built.id);
+      return hasExisting ? prev.map((l) => (l.id === built.id ? built : l)) : [built, ...prev];
+    });
+    setActiveTab('lists');
+    showToast(`Auto-populated "${built.name}" with ${built.items.length} usuals.`);
+  };
+
+  const handleImportTescoList = async (tl: TescoNativeList) => {
+    const items: ShoppingListItem[] = tl.productIds.map((pid) => {
+      const p = productsById.get(pid);
+      return {
+        productId: pid,
+        qty: 1,
+        fallbackTitle: p?.title ?? `Tesco Item ${pid}`,
+        fallbackPrice: p ? (p.clubcardPrice ?? p.price) : null,
+      };
+    });
+    await handleCreateListWithItems(tl.name, items);
+  };
+
+  const handleToggleListRecurring = async (
+    id: string,
+    isRecurring: boolean,
+    cadenceDays: number
+  ) => {
+    const target = lists.find((l) => l.id === id);
+    if (!target || !dbRef.current) return;
+    const next: ShoppingList = {
+      ...target,
+      isRecurring,
+      cadenceDays,
+      updatedAt: Date.now(),
+    };
+    await dbRef.current.saveList(next);
+    setLists((prev) => prev.map((l) => (l.id === id ? next : l)));
+  };
+
+  const handleDuplicateList = async (id: string) => {
+    const target = lists.find((l) => l.id === id);
+    if (!target || !dbRef.current) return;
+    const now = Date.now();
+    const copy: ShoppingList = {
+      ...target,
+      id: `list-${now}`,
+      name: `${target.name} (Copy)`,
+      autoGenerated: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await dbRef.current.saveList(copy);
+    setLists((prev) => [copy, ...prev]);
+    showToast(`Duplicated "${target.name}".`);
+  };
+
+  const handleSnoozeForgotten = (productId: string) => {
+    const fiveDaysMs = 5 * 86_400_000;
+    updateShopMemory((prev) => ({
+      ...prev,
+      snoozedUntil: {
+        ...prev.snoozedUntil,
+        [productId]: Date.now() + fiveDaysMs,
+      },
+    }));
+    showToast('Snoozed suggestion for 5 days.');
+  };
+
+  const handleAddForgotten = (sug: ForgottenSuggestion) => {
+    const p = productsById.get(sug.productId);
+    handleChangeProductQty(
+      p ?? {
+        id: sug.productId,
+        title: sug.title,
+        price: sug.price,
+        clubcardPrice: sug.clubcardPrice,
+        imageUrl: sug.imageUrl,
+      },
+      sug.suggestedQty
+    );
+  };
+
+  const handleCheckoutClick = () => {
+    if (trolley.totalCount > 0) {
+      updateShopMemory((mem) => recordTrolleySnapshot(mem, trolley));
+    }
+    if (forgottenItems.length > 0) {
+      setCheckoutPromptOpen(true);
+      return;
+    }
+    setIsOpen(false);
+    window.location.assign('https://www.tesco.com/groceries/en-GB/trolley');
   };
 
   const handleSaveTrolleyAsList = async () => {
@@ -825,7 +1007,9 @@ export function App({ initialToggleRegister }: AppProps) {
         tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
 
       if (e.key === 'Escape') {
-        if (listPickerProduct) {
+        if (checkoutPromptOpen) {
+          setCheckoutPromptOpen(false);
+        } else if (listPickerProduct) {
           setListPickerProduct(null);
         } else if (isTyping && searchQuery) {
           setSearchQuery('');
@@ -1156,9 +1340,16 @@ export function App({ initialToggleRegister }: AppProps) {
             {activeTab === 'lists' && (
               <ListsView
                 lists={lists}
+                products={products}
                 productsById={productsById}
                 trolley={trolley}
+                tescoLists={shopMemory.tescoLists}
                 onCreateList={(name) => void handleCreateList(name)}
+                onCreateListWithItems={(name, items) => void handleCreateListWithItems(name, items)}
+                onAutoBuildUsuals={() => void handleAutoBuildUsuals()}
+                onImportTescoList={(tl) => void handleImportTescoList(tl)}
+                onDuplicateList={(id) => void handleDuplicateList(id)}
+                onToggleRecurring={(id, rec, days) => void handleToggleListRecurring(id, rec, days)}
                 onRenameList={(id, name) => {
                   const target = lists.find((l) => l.id === id);
                   if (!target || !dbRef.current) return;
@@ -1172,6 +1363,7 @@ export function App({ initialToggleRegister }: AppProps) {
                   setLists((prev) => prev.filter((l) => l.id !== id));
                   showToast('Deleted list.');
                 }}
+                onAddProductToList={(listId, product) => void handleAddToList(listId, product)}
                 onUpdateListItemQty={(listId, productId, qty) => {
                   const target = lists.find((l) => l.id === listId);
                   if (!target || !dbRef.current) return;
@@ -1197,6 +1389,7 @@ export function App({ initialToggleRegister }: AppProps) {
                   setLists((prev) => prev.map((l) => (l.id === listId ? next : l)));
                 }}
                 onAddAllToTrolley={handleAddAllListToTrolley}
+                onChangeTrolleyQty={(prod, nextQty) => handleChangeProductQty(prod, nextQty)}
               />
             )}
 
@@ -1229,18 +1422,20 @@ export function App({ initialToggleRegister }: AppProps) {
                 onImportBackup={async (json) => {
                   if (!dbRef.current) return;
                   await dbRef.current.importBackupJson(json);
-                  const [p, h, m, l, s] = await Promise.all([
+                  const [p, h, m, l, s, mem] = await Promise.all([
                     dbRef.current.getAllProducts(),
                     dbRef.current.getPriceHistoryMap(),
                     dbRef.current.getAllItemMeta(),
                     dbRef.current.getLists(),
                     dbRef.current.getSettings(),
+                    dbRef.current.getShopMemory(),
                   ]);
                   setProducts(p);
                   setPriceHistoryMap(h);
                   setItemMetaMap(m);
                   setLists(l);
                   setSettings(s);
+                  setShopMemory(mem);
                 }}
                 onClearCache={async () => {
                   if (!dbRef.current) return;
@@ -1260,7 +1455,10 @@ export function App({ initialToggleRegister }: AppProps) {
         <TrolleySidebar
           trolley={trolley}
           queueState={queueState}
+          forgottenItems={forgottenItems}
           onChangeQty={(item, qty) => handleChangeProductQty(item, qty)}
+          onAddForgotten={handleAddForgotten}
+          onSnoozeForgotten={handleSnoozeForgotten}
           onRefreshTrolley={() => void handleRefreshTrolley()}
           onSaveAsList={() => void handleSaveTrolleyAsList()}
           onStartCalibration={() => {
@@ -1271,8 +1469,75 @@ export function App({ initialToggleRegister }: AppProps) {
             setIsOpen(false);
             window.location.assign(`https://www.tesco.com${path}`);
           }}
+          onCheckoutClick={handleCheckoutClick}
         />
       </div>
+
+      {checkoutPromptOpen && (
+        <div className="tfs-modal-backdrop" onClick={() => setCheckoutPromptOpen(false)}>
+          <div className="tfs-modal" style={{ width: 'min(520px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3 className="tfs-panel-title">Before You Checkout — Did You Forget?</h3>
+            <div style={{ fontSize: '12px', color: '#475569', marginBottom: '10px' }}>
+              These items from your recurring checklists or usual purchase cycle aren&apos;t in your trolley yet:
+            </div>
+            <div style={{ maxHeight: '260px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '14px' }}>
+              {forgottenItems.map((sug) => (
+                <div
+                  key={sug.productId}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    padding: '6px 8px',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: '6px',
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="tfs-prod-title">{sug.title}</div>
+                    <div style={{ fontSize: '11px', color: '#92400e' }}>{sug.reason}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="tfs-btn tfs-btn-primary"
+                    onClick={() => handleAddForgotten(sug)}
+                  >
+                    + Add {sug.suggestedQty - sug.currentQty}
+                  </button>
+                  <button
+                    type="button"
+                    className="tfs-btn"
+                    onClick={() => handleSnoozeForgotten(sug.productId)}
+                  >
+                    Snooze
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                className="tfs-btn"
+                onClick={() => setCheckoutPromptOpen(false)}
+              >
+                Keep Shopping
+              </button>
+              <button
+                type="button"
+                className="tfs-btn tfs-btn-accent"
+                onClick={() => {
+                  setCheckoutPromptOpen(false);
+                  setIsOpen(false);
+                  window.location.assign('https://www.tesco.com/groceries/en-GB/trolley');
+                }}
+              >
+                Continue to Tesco Checkout ↗
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {listPickerProduct && (
         <div

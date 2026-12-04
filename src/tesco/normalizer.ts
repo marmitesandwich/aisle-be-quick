@@ -1,4 +1,10 @@
-import type { OpRole, Product, TrolleyItem, TrolleyState } from '../types/domain';
+import type {
+  OpRole,
+  Product,
+  TescoNativeList,
+  TrolleyItem,
+  TrolleyState,
+} from '../types/domain';
 
 type AnyObj = Record<string, unknown>;
 
@@ -251,6 +257,18 @@ function toProduct(
       : `https://www.tesco.com${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
     : `https://www.tesco.com/groceries/en-GB/products/${slugId}`;
 
+  const lastPurchaseStr = str(
+    (isRecord(node.additionalProductInfo) ? node.additionalProductInfo.lastPurchaseDate : undefined) ??
+      node.lastPurchaseDate
+  );
+  let lastPurchasedAt: number | undefined;
+  if (lastPurchaseStr) {
+    const parsedTs = Date.parse(lastPurchaseStr);
+    if (Number.isFinite(parsedTs)) {
+      lastPurchasedAt = parsedTs;
+    }
+  }
+
   return {
     id,
     tpnb,
@@ -274,6 +292,7 @@ function toProduct(
         ? true
         : undefined,
     favouriteRank: context?.isFavourites ? rank : undefined,
+    lastPurchasedAt,
     lastSeenAt: now,
     source: context?.source,
   };
@@ -764,4 +783,56 @@ export function extractFromHtmlDocument(
     products: Array.from(productsMap.values()),
     trolley,
   };
+}
+
+/**
+ * Extracts custom shopping lists from Tesco's GetCustomShoppingLists GraphQL payloads.
+ */
+export function extractTescoListsFromPayload(payload: unknown): TescoNativeList[] {
+  const byId = new Map<string, TescoNativeList>();
+  const visited = new Set<unknown>();
+
+  function walk(node: unknown, depth: number) {
+    if (depth > 12 || !node || typeof node !== 'object') return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+
+    const obj = node as AnyObj;
+    if (Array.isArray(obj.shoppingLists)) {
+      for (const entry of obj.shoppingLists) {
+        if (!isRecord(entry)) continue;
+        const id = str(entry.id);
+        const name = str(entry.name);
+        if (!id || !name) continue;
+        const productIds: string[] = [];
+        if (Array.isArray(entry.items)) {
+          for (const li of entry.items) {
+            if (!isRecord(li)) continue;
+            const nested = isRecord(li.item) ? li.item : null;
+            const pid = str(nested?.tpnc ?? nested?.id ?? li.productId ?? li.id);
+            if (pid && !productIds.includes(pid)) {
+              productIds.push(pid);
+            }
+          }
+        }
+        const prev = byId.get(id);
+        if (!prev || productIds.length >= prev.productIds.length) {
+          byId.set(id, { id, name, productIds });
+        }
+      }
+    }
+
+    for (const key of Object.keys(obj)) {
+      if (key === 'query' || key === 'extensions') continue;
+      walk(obj[key], depth + 1);
+    }
+  }
+
+  walk(payload, 0);
+  return Array.from(byId.values());
 }

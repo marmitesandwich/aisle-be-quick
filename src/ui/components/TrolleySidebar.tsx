@@ -1,27 +1,38 @@
+import { useState } from 'preact/hooks';
 import type { QueueStateSnapshot } from '../../tesco/queue';
-import type { TrolleyItem, TrolleyState } from '../../types/domain';
+import type { ForgottenSuggestion, TrolleyItem, TrolleyState } from '../../types/domain';
 import { formatGbp, formatTimeAgo } from '../format';
 
 interface TrolleySidebarProps {
   trolley: TrolleyState;
   queueState: QueueStateSnapshot;
+  forgottenItems: ForgottenSuggestion[];
   onChangeQty: (item: TrolleyItem, nextQty: number) => void;
+  onAddForgotten: (item: ForgottenSuggestion) => void;
+  onSnoozeForgotten: (productId: string) => void;
   onRefreshTrolley: () => void;
   onSaveAsList: () => void;
   onStartCalibration: () => void;
   onNavigateNative: (path: string) => void;
+  onCheckoutClick: () => void;
 }
 
 export function TrolleySidebar({
   trolley,
   queueState,
+  forgottenItems,
   onChangeQty,
+  onAddForgotten,
+  onSnoozeForgotten,
   onRefreshTrolley,
   onSaveAsList,
   onStartCalibration,
   onNavigateNative,
+  onCheckoutClick,
 }: TrolleySidebarProps) {
+  const [forgetOpen, setForgetOpen] = useState(true);
   const items = Object.values(trolley.items).filter((i) => i.qty > 0);
+  const topForgotten = forgottenItems.slice(0, 5);
 
   return (
     <aside className="tfs-sidebar">
@@ -90,6 +101,89 @@ export function TrolleySidebar({
         </div>
       </div>
 
+      {topForgotten.length > 0 && (
+        <div
+          style={{
+            background: '#fffbeb',
+            borderBottom: '1px solid #fde68a',
+            padding: '8px 12px',
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            style={{
+              width: '100%',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              cursor: 'pointer',
+              fontWeight: 800,
+              fontSize: '12px',
+              color: '#92400e',
+            }}
+            onClick={() => setForgetOpen((v) => !v)}
+          >
+            <span>Did you forget? ({forgottenItems.length})</span>
+            <span>{forgetOpen ? '▲' : '▼'}</span>
+          </button>
+
+          {forgetOpen && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '6px' }}>
+              {topForgotten.map((sug) => (
+                <div
+                  key={sug.productId}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '6px',
+                    fontSize: '11.5px',
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        color: '#0f172a',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                      title={sug.title}
+                    >
+                      {sug.title}
+                    </div>
+                    <div style={{ fontSize: '10.5px', color: '#92400e' }}>{sug.reason}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="tfs-btn tfs-btn-primary"
+                    style={{ padding: '2px 7px', fontSize: '11px' }}
+                    onClick={() => onAddForgotten(sug)}
+                    title={`Set trolley qty to ${sug.suggestedQty}`}
+                  >
+                    + {sug.suggestedQty - sug.currentQty}
+                  </button>
+                  <button
+                    type="button"
+                    className="tfs-btn"
+                    style={{ padding: '2px 6px', fontSize: '11px' }}
+                    onClick={() => onSnoozeForgotten(sug.productId)}
+                    title="Snooze suggestion for 5 days"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="tfs-sidebar-list">
         {items.length === 0 ? (
           <div style={{ textAlign: 'center', color: '#64748b', padding: '24px 8px', fontSize: '12px' }}>
@@ -147,7 +241,7 @@ export function TrolleySidebar({
           <button
             type="button"
             className="tfs-btn tfs-btn-accent"
-            onClick={() => onNavigateNative('/groceries/en-GB/trolley')}
+            onClick={onCheckoutClick}
           >
             Checkout ↗
           </button>

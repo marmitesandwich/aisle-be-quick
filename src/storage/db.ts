@@ -2,6 +2,7 @@ import { classifyOperation } from '../tesco/normalizer';
 import {
   DEFAULT_SETTINGS,
   EMPTY_CACHE_META,
+  EMPTY_SHOP_MEMORY,
   EMPTY_TROLLEY,
   type CacheSyncMeta,
   type CapturedOp,
@@ -9,6 +10,7 @@ import {
   type PricePoint,
   type Product,
   type ShimSettings,
+  type ShopMemory,
   type ShoppingList,
   type TrolleyState,
 } from '../types/domain';
@@ -34,6 +36,7 @@ export interface ShimBackupPayload {
   itemMeta: ItemMeta[];
   lists: ShoppingList[];
   settings: ShimSettings;
+  shopMemory?: ShopMemory;
 }
 
 /**
@@ -194,6 +197,10 @@ export class ShimDatabase {
         isSponsored: prev ? prev.isSponsored && item.isSponsored : item.isSponsored,
         isFavourite: opts?.markFavourite ? true : item.isFavourite ?? prev?.isFavourite,
         favouriteRank: item.favouriteRank ?? prev?.favouriteRank,
+        lastPurchasedAt:
+          item.lastPurchasedAt && prev?.lastPurchasedAt
+            ? Math.max(item.lastPurchasedAt, prev.lastPurchasedAt)
+            : item.lastPurchasedAt ?? prev?.lastPurchasedAt,
         lastSeenAt: now,
       };
       existingMap.set(merged.id, merged);
@@ -372,6 +379,41 @@ export class ShimDatabase {
     await this.withStore(STORES.KV, 'readwrite', (s) => s.put({ key: 'cacheMeta', value: meta }));
   }
 
+  async getShopMemory(): Promise<ShopMemory> {
+    await this.init();
+    if (!this.db) {
+      const saved = this.memKv.get('shopMemory') as Partial<ShopMemory> | undefined;
+      return {
+        ...EMPTY_SHOP_MEMORY,
+        ...(saved ?? {}),
+        stats: { ...(saved?.stats ?? {}) },
+        snoozedUntil: { ...(saved?.snoozedUntil ?? {}) },
+        tescoLists: saved?.tescoLists ?? [],
+      };
+    }
+    const row = await this.withStore<{ key: string; value: Partial<ShopMemory> }>(
+      STORES.KV,
+      'readonly',
+      (s) => s.get('shopMemory')
+    );
+    return {
+      ...EMPTY_SHOP_MEMORY,
+      ...(row?.value ?? {}),
+      stats: { ...(row?.value?.stats ?? {}) },
+      snoozedUntil: { ...(row?.value?.snoozedUntil ?? {}) },
+      tescoLists: row?.value?.tescoLists ?? [],
+    };
+  }
+
+  async saveShopMemory(memory: ShopMemory): Promise<void> {
+    await this.init();
+    if (!this.db) {
+      this.memKv.set('shopMemory', memory);
+      return;
+    }
+    await this.withStore(STORES.KV, 'readwrite', (s) => s.put({ key: 'shopMemory', value: memory }));
+  }
+
   async pruneStaleProducts(protectedIds: Set<string>, maxAgeDays: number): Promise<number> {
     await this.init();
     const all = await this.getAllProducts();
@@ -486,6 +528,7 @@ export class ShimDatabase {
     const itemMeta = Array.from((await this.getAllItemMeta()).values());
     const lists = await this.getLists();
     const settings = await this.getSettings();
+    const shopMemory = await this.getShopMemory();
 
     const payload: ShimBackupPayload = {
       version: 1,
@@ -495,6 +538,7 @@ export class ShimDatabase {
       itemMeta,
       lists,
       settings,
+      shopMemory,
     };
     return JSON.stringify(payload, null, 2);
   }
@@ -516,6 +560,12 @@ export class ShimDatabase {
     }
     if (parsed.settings) {
       await this.saveSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+    }
+    if (parsed.shopMemory) {
+      await this.saveShopMemory({
+        ...EMPTY_SHOP_MEMORY,
+        ...parsed.shopMemory,
+      });
     }
   }
 }

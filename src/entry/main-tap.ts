@@ -9,6 +9,7 @@ import {
   classifyOperation,
   extractFromHtmlDocument,
   extractProductsFromPayload,
+  extractTescoListsFromPayload,
   extractTrolleyFromPayload,
 } from '../tesco/normalizer';
 import { buildReplayedRequest } from '../tesco/replay';
@@ -221,9 +222,10 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
       }
 
       const trolley = extractTrolleyFromPayload(jsonData);
+      const tescoLists = extractTescoListsFromPayload(jsonData);
 
       const shouldStore =
-        role !== 'unknown' || products.length > 0 || trolley !== null;
+        role !== 'unknown' || products.length > 0 || trolley !== null || tescoLists.length > 0;
       if (!shouldStore) return;
 
       let snippet = '';
@@ -281,6 +283,7 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         products,
         trolley,
         isFavourites: isFavourites && role === 'favourites',
+        tescoLists: tescoLists.length > 0 ? tescoLists : undefined,
       });
     } catch {
       // Never throw into Tesco's runtime

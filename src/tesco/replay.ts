@@ -212,6 +212,12 @@ export function buildReplayedRequest(
           }
         }
 
+        if (op.role === 'favourites' && isRecord(node.variables)) {
+          if ('includePurchaseInfo' in node.variables) {
+            node.variables.includePurchaseInfo = true;
+          }
+        }
+
         if (isRecord(node.variables)) {
           patchVariablesObject(node.variables, overrides);
         } else {
