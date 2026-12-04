@@ -66,7 +66,7 @@ export function InspectorView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `tesco-fast-shim-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `aisle-be-quick-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     onNotify('Downloaded local backup JSON.');
@@ -135,7 +135,7 @@ export function InspectorView({
                 onUpdateSettings({ autoOpenOverlay: (e.target as HTMLInputElement).checked })
               }
             />
-            Auto-open Fast Shim on Tesco Groceries
+            Auto-open Aisle Be Quick on Tesco Groceries
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
             <input

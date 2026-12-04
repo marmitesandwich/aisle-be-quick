@@ -54,7 +54,7 @@ async function run() {
     console.log('Watching for changes...');
   } else {
     await Promise.all(configs.map((cfg) => esbuild.build(cfg)));
-    console.log('Built Tesco Fast Shim extension into dist/');
+    console.log('Built Aisle Be Quick extension into dist/');
   }
 }
 

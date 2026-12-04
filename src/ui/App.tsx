@@ -1133,7 +1133,7 @@ export function App({ initialToggleRegister }: AppProps) {
             setIsOpen(true);
           }}
         >
-          Back to Fast Shim
+          Back to Aisle Be Quick
         </button>
       </div>
     );
@@ -1145,21 +1145,21 @@ export function App({ initialToggleRegister }: AppProps) {
         type="button"
         className="tfs-launcher"
         onClick={() => setIsOpen(true)}
-        title="Open Tesco Fast Shim (Alt+T)"
+        title="Open Aisle Be Quick (Alt+T)"
       >
         <span className="tfs-bolt">⚡</span>
-        <span>Fast Shim</span>
+        <span>Aisle Be Quick</span>
         <span className="tfs-launcher-badge">{trolley.totalCount}</span>
       </button>
     );
   }
 
   return (
-    <div className="tfs-overlay" role="dialog" aria-label="Tesco Fast Shim Overlay">
+    <div className="tfs-overlay" role="dialog" aria-label="Aisle Be Quick Overlay">
       <header className="tfs-header">
         <div className="tfs-brand">
           <span className="tfs-bolt">⚡</span>
-          <span>Tesco Fast Shim</span>
+          <span>Aisle Be Quick</span>
         </div>
 
         <nav className="tfs-tabs">
