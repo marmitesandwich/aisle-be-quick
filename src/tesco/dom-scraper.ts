@@ -2,6 +2,7 @@ import type { Product, TrolleyState } from '../types/domain';
 import {
   extractProductsFromPayload,
   extractTrolleyFromPayload,
+  isMarketplaceUrl,
   parsePrice,
   parseUnitPrice,
 } from './normalizer';
@@ -86,7 +87,10 @@ export function scrapeCurrentPageDom(doc: Document, urlStr: string): {
         imageUrl: img,
         productUrl: href.startsWith('http') ? href : `https://www.tesco.com${href}`,
         isSponsored: /sponsored/i.test(cardText),
-        isMarketplace: /marketplace|sold by/i.test(cardText),
+        isMarketplace:
+          /marketplace|sold by|delivered by/i.test(cardText) ||
+          isMarketplaceUrl(img) ||
+          Boolean(card?.querySelector('[data-auto*="marketplace" i], [class*="marketplace" i]')),
         available: !/out of stock|currently unavailable/i.test(cardText),
         isFavourite: isFavouritesPage ? true : undefined,
         favouriteRank: isFavouritesPage ? idx + 1 : undefined,

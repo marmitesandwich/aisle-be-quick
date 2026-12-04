@@ -669,4 +669,69 @@ describe('payload extraction', () => {
       isMarketplace: true,
     });
   });
+
+  it('detects Marketplace via /media/marketplace/ URLs, forceMarketplace, HTML img tags, and skips empty GetProductMultiseller sellers.results', () => {
+    const urlBased = extractProductsFromPayload({
+      data: {
+        search: {
+          results: [
+            {
+              node: {
+                id: '380057594',
+                tpnc: '380057594',
+                title: 'David Fischhoff Rose Bowl Graveside Ornament',
+                defaultImageUrl:
+                  'https://digitalcontent.api.tesco.com/v2/media/marketplace/5aab169f/img.jpeg',
+                price: { actual: 19.99 },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(urlBased[0]?.isMarketplace).toBe(true);
+
+    const forced = extractProductsFromPayload(
+      {
+        data: {
+          recommendations: {
+            productItems: [
+              {
+                id: '380057631',
+                title: 'Recommendation Item',
+                price: { actual: 14.99 },
+              },
+            ],
+          },
+        },
+      },
+      { forceMarketplace: true }
+    );
+    expect(forced[0]?.isMarketplace).toBe(true);
+
+    const ghsMultiseller = extractProductsFromPayload({
+      data: {
+        product: {
+          __typename: 'ProductType',
+          id: '254638565',
+          tpnc: '254638565',
+          title: 'Tesco Carrots Loose',
+          price: { actual: 0.65 },
+          sellers: { results: [] },
+        },
+      },
+    });
+    expect(ghsMultiseller[0]?.isMarketplace).toBe(false);
+
+    const htmlDoc = `<!doctype html><html><body>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"items":[{"id":"325513915","tpnc":"325513915","title":"Rose Bowl Tribute Ornament","defaultImageUrl":"https://digitalcontent.api.tesco.com/v2/media/marketplace/abc/rose.jpg","price":12.99}]}}}
+      </script>
+    </body></html>`;
+    const htmlParsed = extractFromHtmlDocument(htmlDoc);
+    expect(htmlParsed.products[0]).toMatchObject({
+      id: '325513915',
+      isMarketplace: true,
+    });
+  });
 });

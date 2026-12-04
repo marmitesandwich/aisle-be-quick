@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ShimDatabase } from '../src/storage/db';
 import { filterAndSortProducts } from '../src/storage/filtering';
 import type { ItemMeta, PricePoint, Product } from '../src/types/domain';
 
@@ -128,5 +129,62 @@ describe('product filtering and sorting', () => {
 
     const shown = filterAndSortProducts(withMp, { hideMarketplace: false });
     expect(shown.find((p) => p.id === '5')).toBeDefined();
+  });
+
+  it('hides legacy /media/marketplace/ items lacking explicit flag and preserves sticky isMarketplace in ShimDatabase', async () => {
+    const legacyMp: Product = {
+      id: '380057594',
+      title: 'David Fischhoff Rose Bowl Graveside Ornament',
+      price: 19.99,
+      clubcardPrice: null,
+      unitPrice: null,
+      imageUrl: 'https://digitalcontent.api.tesco.com/v2/media/marketplace/5aab169f/img.jpeg',
+      isSponsored: false,
+      available: true,
+      lastSeenAt: 1000,
+    };
+
+    expect(filterAndSortProducts([legacyMp], { hideMarketplace: true })).toHaveLength(0);
+    const revealed = filterAndSortProducts([legacyMp], { hideMarketplace: false });
+    expect(revealed).toHaveLength(1);
+    expect(revealed[0].isMarketplace).toBe(true);
+
+    const db = new ShimDatabase();
+    await db.upsertProducts([{ ...legacyMp, isMarketplace: true, sellerName: 'Fischhoff' }]);
+    // Later sparse payload claiming isMarketplace: false must NOT clear true
+    const afterSparse = await db.upsertProducts([
+      {
+        id: '380057594',
+        title: 'David Fischhoff Rose Bowl Graveside Ornament',
+        price: 19.99,
+        clubcardPrice: null,
+        unitPrice: null,
+        isSponsored: false,
+        isMarketplace: false,
+        available: true,
+        lastSeenAt: 2000,
+      },
+    ]);
+    const stored = afterSparse.products.find((p) => p.id === '380057594');
+    expect(stored?.isMarketplace).toBe(true);
+    expect(stored?.sellerName).toBe('Fischhoff');
+
+    // Retroactive normalization via getAllProducts()
+    await db.upsertProducts([
+      {
+        id: 'legacy-mp-2',
+        title: 'Legacy Rose Bowl',
+        price: 15.0,
+        clubcardPrice: null,
+        unitPrice: null,
+        imageUrl: 'https://digitalcontent.api.tesco.com/v2/media/marketplace/xyz/bowl.jpg',
+        isSponsored: false,
+        isMarketplace: false,
+        available: true,
+        lastSeenAt: 2000,
+      },
+    ]);
+    const all = await db.getAllProducts();
+    expect(all.find((p) => p.id === 'legacy-mp-2')?.isMarketplace).toBe(true);
   });
 });

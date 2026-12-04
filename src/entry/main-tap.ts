@@ -201,6 +201,18 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
       const { role, operationName } = classifyOperation(url, method, bodyText, jsonData);
       const isFavourites = role === 'favourites' || /\/(favorites|favourites|buy-lists)/i.test(window.location.pathname);
 
+      const hasMarketplaceProposition = (vars: unknown): boolean => {
+        if (!vars) return false;
+        try {
+          const text = JSON.stringify(vars);
+          return /"value"\s*:\s*"marketplace"|\\"proposition\\"\s*:\s*\\"marketplace\\"/i.test(
+            text
+          );
+        } catch {
+          return false;
+        }
+      };
+
       let products: Product[] = [];
       let batchParsedReq: unknown[] | null = null;
       if (bodyText) {
@@ -224,8 +236,10 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
           const entryIsFav =
             /favou?rite|usual|buy.?again|previously.?bought/i.test(opName) ||
             (opName === 'GetCategoryProducts' && vars?.favourites === true);
+          const entryIsMarketplace = hasMarketplaceProposition(vars);
           const chunk = extractProductsFromPayload(jsonData[i], {
             isFavourites: entryIsFav,
+            forceMarketplace: entryIsMarketplace,
             source: opName || operationName || 'tap',
           });
           for (const item of chunk) {
@@ -236,6 +250,8 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
                 ? {
                     ...prev,
                     ...item,
+                    isMarketplace: Boolean(prev.isMarketplace || item.isMarketplace),
+                    sellerName: item.sellerName ?? prev.sellerName,
                     isFavourite: prev.isFavourite || item.isFavourite,
                   }
                 : item
@@ -244,8 +260,19 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         }
         products = Array.from(byId.values());
       } else {
+        let singleIsMarketplace = false;
+        if (bodyText) {
+          try {
+            singleIsMarketplace = hasMarketplaceProposition(JSON.parse(bodyText));
+          } catch {
+            singleIsMarketplace = /"value"\s*:\s*"marketplace"|\\"proposition\\"\s*:\s*\\"marketplace\\"/i.test(
+              bodyText
+            );
+          }
+        }
         products = extractProductsFromPayload(jsonData, {
           isFavourites: role === 'favourites',
+          forceMarketplace: singleIsMarketplace,
           source: operationName ?? 'tap',
         });
       }

@@ -1,3 +1,4 @@
+import { isMarketplaceProduct } from '../tesco/normalizer';
 import type { ItemMeta, PricePoint, Product, SortMode, TrolleyState } from '../types/domain';
 
 export interface EnrichedProduct extends Product {
@@ -50,8 +51,9 @@ export function filterAndSortProducts(
   const enriched: EnrichedProduct[] = [];
 
   for (const p of products) {
+    const mp = isMarketplaceProduct(p);
     if (opts.hideSponsored && p.isSponsored) continue;
-    if (opts.hideMarketplace && p.isMarketplace) continue;
+    if (opts.hideMarketplace && mp) continue;
     if (opts.hideOutOfStock && !p.available) continue;
     if (opts.favouritesOnly && !p.isFavourite) continue;
     if (opts.clubcardOnly && p.clubcardPrice === null) continue;
@@ -88,6 +90,7 @@ export function filterAndSortProducts(
 
     enriched.push({
       ...p,
+      isMarketplace: mp,
       effectivePrice,
       clubcardSavings,
       priceDelta,

@@ -168,8 +168,24 @@ function detectSponsored(node: AnyObj): boolean {
   return false;
 }
 
-function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?: string } {
+export function isMarketplaceUrl(url?: string): boolean {
+  return Boolean(url && /\/(?:media\/)?marketplace\//i.test(url));
+}
+
+export function isMarketplaceProduct(
+  p: Pick<Product, 'isMarketplace' | 'sellerName' | 'imageUrl' | 'productUrl'>
+): boolean {
+  return Boolean(
+    p.isMarketplace || p.sellerName || isMarketplaceUrl(p.imageUrl) || isMarketplaceUrl(p.productUrl)
+  );
+}
+
+function detectMarketplace(
+  node: AnyObj,
+  forceMarketplace?: boolean
+): { isMarketplace: boolean; sellerName?: string } {
   const typename = str(node.__typename ?? node.typename);
+  const lowerTypename = typename?.toLowerCase() ?? '';
   const productType = str(node.productType)?.toLowerCase() ?? '';
 
   let sellerObj: AnyObj | null = isRecord(node.seller) ? node.seller : null;
@@ -189,7 +205,6 @@ function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?:
     ? str(sellerObj.name ?? sellerObj.partnerName ?? sellerObj.businessName)
     : undefined;
   const hasSeller = Boolean(sellerObj && (str(sellerObj.id) || sellerName));
-  const hasSellersResults = sellerResults.length > 0;
 
   const hasProductDelivery = (val: unknown): boolean => {
     if (isRecord(val)) {
@@ -204,17 +219,37 @@ function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?:
     return false;
   };
 
+  const hasMpSellerResults = sellerResults.some(
+    (res) =>
+      isRecord(res) &&
+      (str(res.__typename)?.toLowerCase() === 'mpproduct' ||
+        (isRecord(res.seller) &&
+          Boolean(
+            str(res.seller.id) ||
+              str(res.seller.name ?? res.seller.partnerName ?? res.seller.businessName)
+          )) ||
+        hasProductDelivery(res.fulfilment) ||
+        hasProductDelivery(res.bestDelivery))
+  );
+
   const hasMpFulfilment =
     hasProductDelivery(node.fulfilment) ||
-    hasProductDelivery(node.bestDelivery) ||
-    sellerResults.some((res) => isRecord(res) && hasProductDelivery(res.fulfilment));
+    hasProductDelivery(node.bestDelivery);
+
+  const imgUrl = pickImageUrl(node);
+  const rawProdUrl = str(node.productUrl ?? node.url ?? node.href);
 
   const isMarketplace =
-    typename === 'MPProduct' ||
+    forceMarketplace === true ||
+    lowerTypename === 'mpproduct' ||
+    lowerTypename.includes('marketplace') ||
     productType.includes('marketplace') ||
+    productType === 'mpproduct' ||
     hasSeller ||
-    hasSellersResults ||
-    hasMpFulfilment;
+    hasMpSellerResults ||
+    hasMpFulfilment ||
+    isMarketplaceUrl(imgUrl) ||
+    isMarketplaceUrl(rawProdUrl);
 
   return { isMarketplace, sellerName };
 }
@@ -259,7 +294,7 @@ function looksLikeProduct(node: AnyObj): boolean {
 function toProduct(
   raw: AnyObj,
   now: number,
-  context?: { isFavourites?: boolean; source?: string },
+  context?: { isFavourites?: boolean; forceMarketplace?: boolean; source?: string },
   rank?: number
 ): Product | null {
   const node: AnyObj = isRecord(raw.product) ? { ...raw, ...raw.product } : raw;
@@ -332,8 +367,8 @@ function toProduct(
     }
   }
 
-  const mpRaw = detectMarketplace(raw);
-  const mpNode = detectMarketplace(node);
+  const mpRaw = detectMarketplace(raw, context?.forceMarketplace);
+  const mpNode = detectMarketplace(node, context?.forceMarketplace);
   const isMarketplace = mpRaw.isMarketplace || mpNode.isMarketplace;
   const sellerName = mpNode.sellerName ?? mpRaw.sellerName;
 
@@ -374,7 +409,7 @@ function toProduct(
  */
 export function extractProductsFromPayload(
   payload: unknown,
-  context?: { isFavourites?: boolean; source?: string }
+  context?: { isFavourites?: boolean; forceMarketplace?: boolean; source?: string }
 ): Product[] {
   const now = Date.now();
   const byId = new Map<string, Product>();
@@ -767,7 +802,7 @@ export function classifyOperation(
  */
 export function extractFromHtmlDocument(
   html: string,
-  context?: { isFavourites?: boolean; source?: string }
+  context?: { isFavourites?: boolean; forceMarketplace?: boolean; source?: string }
 ): { products: Product[]; trolley: TrolleyState | null } {
   const productsMap = new Map<string, Product>();
   let trolley: TrolleyState | null = null;
@@ -841,7 +876,10 @@ export function extractFromHtmlDocument(
             imageUrl: img,
             productUrl: href.startsWith('http') ? href : `https://www.tesco.com${href}`,
             isSponsored: /sponsored/i.test(cardText),
-            isMarketplace: /marketplace|sold by/i.test(cardText),
+            isMarketplace:
+              /marketplace|sold by|delivered by/i.test(cardText) ||
+              isMarketplaceUrl(img) ||
+              Boolean(card?.querySelector('[data-auto*="marketplace" i], [class*="marketplace" i]')),
             available: !/out of stock|currently unavailable/i.test(cardText),
             isFavourite: context?.isFavourites ? true : undefined,
             favouriteRank: context?.isFavourites ? idx + 1 : undefined,

@@ -1,4 +1,4 @@
-import { classifyOperation } from '../tesco/normalizer';
+import { classifyOperation, isMarketplaceProduct, isMarketplaceUrl } from '../tesco/normalizer';
 import {
   DEFAULT_SETTINGS,
   EMPTY_CACHE_META,
@@ -136,8 +136,10 @@ export class ShimDatabase {
 
   async getAllProducts(): Promise<Product[]> {
     await this.init();
-    if (!this.db) return Array.from(this.memProducts.values());
-    return this.getAllFromStore<Product>(STORES.PRODUCTS);
+    const raw = !this.db
+      ? Array.from(this.memProducts.values())
+      : await this.getAllFromStore<Product>(STORES.PRODUCTS);
+    return raw.map((p) => (isMarketplaceProduct(p) && !p.isMarketplace ? { ...p, isMarketplace: true } : p));
   }
 
   async getPriceHistoryMap(): Promise<Map<string, PricePoint[]>> {
@@ -180,6 +182,18 @@ export class ShimDatabase {
 
     for (const item of incoming) {
       const prev = existingMap.get(item.id);
+      const resolvedImageUrl = item.imageUrl ?? prev?.imageUrl;
+      const resolvedProductUrl = item.productUrl ?? prev?.productUrl;
+      const resolvedSellerName = item.sellerName ?? prev?.sellerName;
+      const resolvedMarketplace =
+        prev?.isMarketplace === true ||
+        item.isMarketplace === true ||
+        Boolean(resolvedSellerName) ||
+        isMarketplaceUrl(resolvedImageUrl) ||
+        isMarketplaceUrl(resolvedProductUrl)
+          ? true
+          : item.isMarketplace ?? prev?.isMarketplace;
+
       const merged: Product = {
         ...(prev ?? {}),
         ...item,
@@ -191,12 +205,13 @@ export class ShimDatabase {
           item.clubcardPrice !== null ? item.clubcardPrice : item.price !== null ? null : prev?.clubcardPrice ?? null,
         unitPrice: item.unitPrice ?? prev?.unitPrice ?? null,
         unitOfMeasure: item.unitOfMeasure ?? prev?.unitOfMeasure,
-        imageUrl: item.imageUrl ?? prev?.imageUrl,
+        imageUrl: resolvedImageUrl,
+        productUrl: resolvedProductUrl,
         aisle: item.aisle ?? prev?.aisle,
         department: item.department ?? prev?.department,
         isSponsored: prev ? prev.isSponsored && item.isSponsored : item.isSponsored,
-        isMarketplace: item.isMarketplace ?? prev?.isMarketplace,
-        sellerName: item.sellerName ?? prev?.sellerName,
+        isMarketplace: resolvedMarketplace,
+        sellerName: resolvedSellerName,
         isFavourite: opts?.markFavourite ? true : item.isFavourite ?? prev?.isFavourite,
         favouriteRank: item.favouriteRank ?? prev?.favouriteRank,
         lastPurchasedAt:
@@ -390,6 +405,7 @@ export class ShimDatabase {
         ...(saved ?? {}),
         stats: { ...(saved?.stats ?? {}) },
         snoozedUntil: { ...(saved?.snoozedUntil ?? {}) },
+        snoozedSwaps: { ...(saved?.snoozedSwaps ?? {}) },
         tescoLists: saved?.tescoLists ?? [],
       };
     }
@@ -403,6 +419,7 @@ export class ShimDatabase {
       ...(row?.value ?? {}),
       stats: { ...(row?.value?.stats ?? {}) },
       snoozedUntil: { ...(row?.value?.snoozedUntil ?? {}) },
+      snoozedSwaps: { ...(row?.value?.snoozedSwaps ?? {}) },
       tescoLists: row?.value?.tescoLists ?? [],
     };
   }
