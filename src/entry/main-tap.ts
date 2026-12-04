@@ -77,7 +77,7 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
           return false;
         }
         const query = typeof rec.query === 'string' ? rec.query : '';
-        return !query || /\btitle\b/i.test(query) || /\bsplitView\b/i.test(query);
+        return !query || /\btitle\b/i.test(query);
       });
       if (!getBasketEntry) return null;
       return {
@@ -161,7 +161,8 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
       const lowerUrl = url.toLowerCase();
       if (
         lowerUrl.includes('/groceries/discover') ||
-        lowerUrl.includes('groceries-route=prefetch')
+        lowerUrl.includes('groceries-route=prefetch') ||
+        lowerUrl.includes('/search/suggestion')
       ) {
         return;
       }
@@ -169,10 +170,56 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
       recordHeaders(reqHeaders);
       const { role, operationName } = classifyOperation(url, method, bodyText, jsonData);
       const isFavourites = role === 'favourites' || /\/(favorites|favourites|buy-lists)/i.test(window.location.pathname);
-      const products = extractProductsFromPayload(jsonData, {
-        isFavourites: role === 'favourites',
-        source: operationName ?? 'tap',
-      });
+
+      let products: Product[] = [];
+      let batchParsedReq: unknown[] | null = null;
+      if (bodyText) {
+        try {
+          const p = JSON.parse(bodyText);
+          if (Array.isArray(p)) batchParsedReq = p;
+        } catch {
+          // non-JSON body
+        }
+      }
+
+      if (batchParsedReq && Array.isArray(jsonData) && batchParsedReq.length === jsonData.length) {
+        const byId = new Map<string, Product>();
+        for (let i = 0; i < batchParsedReq.length; i += 1) {
+          const reqEntry = batchParsedReq[i] as Record<string, unknown> | null;
+          const opName = typeof reqEntry?.operationName === 'string' ? reqEntry.operationName : '';
+          const vars =
+            reqEntry && typeof reqEntry.variables === 'object' && reqEntry.variables !== null
+              ? (reqEntry.variables as Record<string, unknown>)
+              : null;
+          const entryIsFav =
+            /favou?rite|usual|buy.?again|previously.?bought/i.test(opName) ||
+            (opName === 'GetCategoryProducts' && vars?.favourites === true);
+          const chunk = extractProductsFromPayload(jsonData[i], {
+            isFavourites: entryIsFav,
+            source: opName || operationName || 'tap',
+          });
+          for (const item of chunk) {
+            const prev = byId.get(item.id);
+            byId.set(
+              item.id,
+              prev
+                ? {
+                    ...prev,
+                    ...item,
+                    isFavourite: prev.isFavourite || item.isFavourite,
+                  }
+                : item
+            );
+          }
+        }
+        products = Array.from(byId.values());
+      } else {
+        products = extractProductsFromPayload(jsonData, {
+          isFavourites: role === 'favourites',
+          source: operationName ?? 'tap',
+        });
+      }
+
       const trolley = extractTrolleyFromPayload(jsonData);
 
       const shouldStore =
@@ -426,7 +473,8 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
           const lowerUrl = (op.url ?? '').toLowerCase();
           if (
             lowerUrl.includes('/groceries/discover') ||
-            lowerUrl.includes('groceries-route=prefetch')
+            lowerUrl.includes('groceries-route=prefetch') ||
+            lowerUrl.includes('/search/suggestion')
           ) {
             continue;
           }
@@ -529,13 +577,50 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         const favOp = opsByRole.get('favourites');
         if (favOp) {
           try {
-            const json = await executeReplayedOp(favOp, { page: 1, count: 100 });
-            const products = extractProductsFromPayload(json, {
+            const pageSize = 50;
+            const maxPages = 5;
+            const firstJson = await executeReplayedOp(favOp, { page: 1, count: pageSize });
+            const combined = new Map<string, Product>();
+            for (const p of extractProductsFromPayload(firstJson, {
               isFavourites: true,
               source: 'favourites-graphql',
-            });
-            if (products.length > 0) {
-              return { products, source: 'favourites-graphql' };
+            })) {
+              combined.set(p.id, p);
+            }
+
+            // Detect totalCount from Tesco's favourites.pageInformation or category.pageInformation
+            const firstArr = Array.isArray(firstJson) ? firstJson : [firstJson];
+            let totalCount = 0;
+            for (const entry of firstArr) {
+              const data = (entry as Record<string, unknown> | null)?.data as
+                | Record<string, unknown>
+                | undefined;
+              const container = (data?.favourites ?? data?.category) as
+                | Record<string, unknown>
+                | undefined;
+              const info = container?.pageInformation as Record<string, unknown> | undefined;
+              const tc = Number(info?.totalCount ?? info?.total ?? 0);
+              if (Number.isFinite(tc) && tc > totalCount) {
+                totalCount = tc;
+              }
+            }
+
+            const totalPages = Math.min(maxPages, Math.ceil(totalCount / pageSize));
+            for (let page = 2; page <= totalPages; page += 1) {
+              await new Promise((r) => setTimeout(r, 250));
+              const nextJson = await executeReplayedOp(favOp, { page, count: pageSize });
+              const nextItems = extractProductsFromPayload(nextJson, {
+                isFavourites: true,
+                source: 'favourites-graphql',
+              });
+              if (nextItems.length === 0) break;
+              for (const p of nextItems) {
+                if (!combined.has(p.id)) combined.set(p.id, p);
+              }
+            }
+
+            if (combined.size > 0) {
+              return { products: Array.from(combined.values()), source: 'favourites-graphql' };
             }
           } catch {
             // Fallback to HTML

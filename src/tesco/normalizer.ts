@@ -332,11 +332,13 @@ export function extractProductsFromPayload(
     }
 
     for (const key of Object.keys(obj)) {
-      // Skip giant query strings, metadata blobs, or the nested product we just merged with its wrapper
+      // Skip giant query strings, metadata blobs, substitutions, exploratory, or the nested product we just merged with its wrapper
       if (
         key === 'query' ||
         key === 'extensions' ||
         key === '__typename' ||
+        key === 'substitutions' ||
+        key === 'exploratory' ||
         (extractedSelf && nestedProduct !== null && key === 'product')
       ) {
         continue;
@@ -559,6 +561,7 @@ export function classifyOperation(
   if (
     lowerUrl.includes('/groceries/discover') ||
     lowerUrl.includes('groceries-route=prefetch') ||
+    lowerUrl.includes('/search/suggestion') ||
     /\.(js|css|svg|png|jpg|webp|woff2?)(\?|$)/i.test(lowerUrl)
   ) {
     return { role: 'unknown' };
@@ -586,14 +589,13 @@ export function classifyOperation(
           }
         }
 
-        // 2. Basket query (ignore sparse mfe-plp GetBasket without title/splitView and Analytics*)
+        // 2. Basket query (ignore sparse mfe-plp / mfe-digital-content GetBasket without title and Analytics*)
         for (const op of ops) {
           const opName = str(op.operationName) ?? '';
           const query = str(op.query) ?? '';
           if (/^analytics/i.test(opName)) continue;
           if (/^(get|fetch|load|view)?(basket|trolley|cart)/i.test(opName)) {
-            const isRichBasket =
-              !query || /\btitle\b/i.test(query) || /\bsplitView\b/i.test(query);
+            const isRichBasket = !query || /\btitle\b/i.test(query);
             if (isRichBasket) {
               return { role: 'basket_get', operationName: opName };
             }

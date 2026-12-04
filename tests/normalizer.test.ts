@@ -460,4 +460,70 @@ describe('payload extraction', () => {
     });
     expect(sparse?.hasServerTotals).toBe(false);
   });
+
+  it('ignores search/suggestion URLs and sparse mfe-digital-content GetBasket with splitView but no title', () => {
+    expect(
+      classifyOperation(
+        'https://search.api.tesco.com/search/suggestion/?distchannel=ghs&query=sliced%20bread',
+        'GET'
+      ).role
+    ).toBe('unknown');
+
+    const digitalContentBatch = JSON.stringify([
+      {
+        operationName: 'getPage',
+        variables: { pageName: '/shop/list-all-categories' },
+        query: 'query getPage { page { pageName } }',
+      },
+      {
+        operationName: 'GetBasket',
+        variables: {},
+        query: 'query GetBasket { basket { id splitView { totalPrice items { id product { id } } } } }',
+      },
+    ]);
+    expect(classifyOperation('https://xapi.tesco.com/', 'POST', digitalContentBatch).role).toBe(
+      'unknown'
+    );
+  });
+
+  it('skips exploratory and substitutions subtrees when extracting products', () => {
+    const payload = {
+      data: {
+        search: {
+          results: [
+            {
+              node: {
+                id: '321548190',
+                tpnc: '321548190',
+                title: 'Tesco Wholemeal Bread',
+                price: { actual: 1.1 },
+                substitutions: [
+                  {
+                    id: '999000',
+                    tpnc: '999000',
+                    title: 'Sub Bread',
+                    price: { actual: 1.2 },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        exploratory: {
+          results: [
+            {
+              node: {
+                id: '888000',
+                title: 'Exploratory Toast',
+                defaultImageUrl: 'https://example.com/toast.jpg',
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const products = extractProductsFromPayload(payload);
+    expect(products.map((p) => p.id)).toEqual(['321548190']);
+  });
 });

@@ -151,6 +151,29 @@ export function buildReplayedRequest(
       const parsed = JSON.parse(op.bodyText);
       const cloned = deepClone(parsed);
 
+      const isSearchEntry = (entry: unknown): boolean => {
+        if (!isRecord(entry)) return false;
+        const name = typeof entry.operationName === 'string' ? entry.operationName : '';
+        if (/search/i.test(name)) return true;
+        if (isRecord(entry.variables)) {
+          return Boolean(
+            entry.variables.query || entry.variables.searchTerm || entry.variables.keyword
+          );
+        }
+        return false;
+      };
+
+      const isFavouritesEntry = (entry: unknown): boolean => {
+        if (!isRecord(entry)) return false;
+        const name = typeof entry.operationName === 'string' ? entry.operationName : '';
+        if (/favou?rite|usual|buy.?again|previously.?bought/i.test(name)) return true;
+        return (
+          name === 'GetCategoryProducts' &&
+          isRecord(entry.variables) &&
+          entry.variables.favourites === true
+        );
+      };
+
       const patchSingleOp = (node: unknown) => {
         if (!isRecord(node)) return;
         if (op.role === 'basket_mutate') {
@@ -180,6 +203,15 @@ export function buildReplayedRequest(
           }
         }
 
+        if (op.role === 'search' && isRecord(node.variables)) {
+          if ('includeSearchExploratory' in node.variables) {
+            node.variables.includeSearchExploratory = false;
+          }
+          if ('showPopularFilter' in node.variables) {
+            node.variables.showPopularFilter = false;
+          }
+        }
+
         if (isRecord(node.variables)) {
           patchVariablesObject(node.variables, overrides);
         } else {
@@ -188,17 +220,23 @@ export function buildReplayedRequest(
       };
 
       if (Array.isArray(cloned)) {
-        const filtered =
-          op.role === 'basket_mutate'
-            ? cloned.filter(
-                (entry) =>
-                  !(
-                    isRecord(entry) &&
-                    typeof entry.operationName === 'string' &&
-                    /^analytics/i.test(entry.operationName)
-                  )
+        let filtered = cloned;
+        if (op.role === 'basket_mutate') {
+          filtered = cloned.filter(
+            (entry) =>
+              !(
+                isRecord(entry) &&
+                typeof entry.operationName === 'string' &&
+                /^analytics/i.test(entry.operationName)
               )
-            : cloned;
+          );
+        } else if (op.role === 'search') {
+          const searchOnly = cloned.filter(isSearchEntry);
+          if (searchOnly.length > 0) filtered = searchOnly;
+        } else if (op.role === 'favourites') {
+          const favOnly = cloned.filter(isFavouritesEntry);
+          if (favOnly.length > 0) filtered = favOnly;
+        }
         filtered.forEach(patchSingleOp);
         nextBody = JSON.stringify(filtered);
       } else {

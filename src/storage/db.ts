@@ -349,7 +349,8 @@ export class ShimDatabase {
       const lowerUrl = (op.url ?? '').toLowerCase();
       if (
         lowerUrl.includes('/groceries/discover') ||
-        lowerUrl.includes('groceries-route=prefetch')
+        lowerUrl.includes('groceries-route=prefetch') ||
+        lowerUrl.includes('/search/suggestion')
       ) {
         continue;
       }

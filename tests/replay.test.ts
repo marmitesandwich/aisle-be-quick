@@ -196,4 +196,90 @@ describe('request replay', () => {
     const safe = redactCapturedOp(op);
     expect(safe.headers['customer-uuid']).toBe('[REDACTED]');
   });
+
+  it('slims batched Search op to [Search] and disables exploratory & popular filters', () => {
+    const op: CapturedOp = {
+      id: 'op-search-batch',
+      role: 'search',
+      operationName: 'Search',
+      url: 'https://xapi.tesco.com/',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify([
+        {
+          operationName: 'Search',
+          variables: {
+            query: 'sliced bread',
+            page: 1,
+            includeSearchExploratory: true,
+            showPopularFilter: true,
+          },
+          query: 'query Search { search { results { node { id } } } }',
+        },
+        {
+          operationName: 'GetBasket',
+          variables: {},
+          query: 'query GetBasket { basket { id } }',
+        },
+      ]),
+      status: 200,
+      capturedAt: 1000,
+      productCount: 24,
+      trolleyCount: 0,
+    };
+
+    const replayed = buildReplayedRequest(op, { query: 'olive oil', page: 2 });
+    const parsed = JSON.parse(replayed!.body!);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].operationName).toBe('Search');
+    expect(parsed[0].variables).toEqual({
+      query: 'olive oil',
+      page: 2,
+      includeSearchExploratory: false,
+      showPopularFilter: false,
+    });
+  });
+
+  it('slims batched GetFavourites op to [GetFavourites] and updates page/count', () => {
+    const op: CapturedOp = {
+      id: 'op-fav-batch',
+      role: 'favourites',
+      operationName: 'GetFavourites',
+      url: 'https://xapi.tesco.com/',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify([
+        {
+          operationName: 'GetCustomShoppingLists',
+          variables: { limit: 20 },
+          query: 'query GetCustomShoppingLists { getShoppingLists { shoppingLists { id } } }',
+        },
+        {
+          operationName: 'GetBuylist',
+          variables: { count: 24 },
+          query: 'query GetBuylist { buylist { title } }',
+        },
+        {
+          operationName: 'GetFavourites',
+          variables: { page: 1, count: 50 },
+          query: 'query GetFavourites { favourites { productItems { id } } }',
+        },
+        {
+          operationName: 'GetBasketAndProfile',
+          variables: {},
+          query: 'query GetBasketAndProfile { basket { id } }',
+        },
+      ]),
+      status: 200,
+      capturedAt: 1000,
+      productCount: 77,
+      trolleyCount: 80,
+    };
+
+    const replayed = buildReplayedRequest(op, { page: 2, count: 50 });
+    const parsed = JSON.parse(replayed!.body!);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].operationName).toBe('GetFavourites');
+    expect(parsed[0].variables).toEqual({ page: 2, count: 50 });
+  });
 });
