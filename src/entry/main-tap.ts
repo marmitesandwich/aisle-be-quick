@@ -733,4 +733,26 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         window.postMessage(resp, window.location.origin);
       });
   });
+
+  // Dead-realm Close fallback: if the extension was unloaded/reloaded and an orphaned overlay
+  // remains open whose isolated content script died, clicking Close removes the orphaned root.
+  window.addEventListener(
+    'click',
+    (e: MouseEvent) => {
+      const path = e.composedPath?.() ?? [];
+      const clickedClose = path.some(
+        (node) =>
+          node instanceof Element && node.getAttribute('data-tfs-close') === 'true'
+      );
+      if (!clickedClose) return;
+
+      setTimeout(() => {
+        const root = document.getElementById('tesco-fast-shim-root');
+        if (root?.shadowRoot?.querySelector('.tfs-overlay')) {
+          root.remove();
+        }
+      }, 120);
+    },
+    true
+  );
 })();

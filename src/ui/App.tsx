@@ -1276,6 +1276,7 @@ export function App({ initialToggleRegister }: AppProps) {
         <button
           type="button"
           className="tfs-btn-header"
+          data-tfs-close="true"
           onClick={() => setIsOpen(false)}
           title="Minimize back to native Tesco (Alt+T / Esc)"
         >

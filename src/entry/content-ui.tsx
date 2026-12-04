@@ -6,14 +6,24 @@ interface RuntimeLike {
   runtime?: {
     onMessage?: {
       addListener: (cb: (msg: unknown) => void) => void;
+      removeListener?: (cb: (msg: unknown) => void) => void;
     };
   };
 }
 
 (() => {
   const globalAny = window as unknown as Record<string, unknown>;
-  if (globalAny.__tescoFastShimMounted) return;
-  globalAny.__tescoFastShimMounted = true;
+  const prevCleanup = globalAny.__tescoFastShimCleanup;
+  if (typeof prevCleanup === 'function') {
+    try {
+      (prevCleanup as () => void)();
+    } catch {
+      // Ignore cleanup failures from an unloaded realm
+    }
+  }
+
+  // Always remove any orphaned DOM root left behind by an earlier extension reload
+  document.getElementById('tesco-fast-shim-root')?.remove();
 
   const host = document.createElement('div');
   host.id = 'tesco-fast-shim-root';
@@ -47,7 +57,7 @@ interface RuntimeLike {
     : ((globalThis as Record<string, unknown>).browser ??
         (globalThis as Record<string, unknown>).chrome)) as RuntimeLike | undefined;
 
-  ext?.runtime?.onMessage?.addListener((msg: unknown) => {
+  const messageHandler = (msg: unknown) => {
     if (
       typeof msg === 'object' &&
       msg !== null &&
@@ -55,5 +65,21 @@ interface RuntimeLike {
     ) {
       toggleFn?.();
     }
-  });
+  };
+
+  ext?.runtime?.onMessage?.addListener(messageHandler);
+
+  globalAny.__tescoFastShimCleanup = () => {
+    try {
+      ext?.runtime?.onMessage?.removeListener?.(messageHandler);
+    } catch {
+      // ignore
+    }
+    try {
+      render(null, mountNode);
+    } catch {
+      // ignore
+    }
+    host.remove();
+  };
 })();
