@@ -15,7 +15,11 @@ interface WebExtApi {
     };
   };
   scripting?: {
-    executeScript: (opts: { target: { tabId: number }; files: string[] }) => Promise<unknown>;
+    executeScript: (opts: {
+      target: { tabId: number };
+      files: string[];
+      world?: 'ISOLATED' | 'MAIN';
+    }) => Promise<unknown>;
   };
   tabs?: {
     query: (info: { url: string | string[] }) => Promise<SimpleTab[]>;
@@ -28,6 +32,15 @@ const ext = ((globalThis as Record<string, unknown>).browser ??
   (globalThis as Record<string, unknown>).chrome) as WebExtApi | undefined;
 
 async function reinjectContentUi(tabId: number): Promise<void> {
+  try {
+    await ext?.scripting?.executeScript({
+      target: { tabId },
+      files: ['main-tap.js'],
+      world: 'MAIN',
+    });
+  } catch {
+    // Fallback cleanly if MAIN-world hot-swap isn't supported on this tab
+  }
   await ext?.scripting?.executeScript({
     target: { tabId },
     files: ['content-ui.js'],

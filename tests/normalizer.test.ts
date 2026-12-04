@@ -619,4 +619,54 @@ describe('payload extraction', () => {
       sellerName: undefined,
     });
   });
+
+  it('detects Marketplace via sellers.results without nested seller and ProductDeliveryType without MPProduct', () => {
+    const payload = {
+      data: {
+        search: {
+          results: [
+            {
+              node: {
+                __typename: 'MPProduct',
+                id: '900111222',
+                tpnc: '900111222',
+                title: 'Marketplace Kettle',
+                sellers: {
+                  results: [
+                    {
+                      id: '900111222',
+                      isForSale: true,
+                      price: { actual: 34.99 },
+                      fulfilment: { __typename: 'ProductDeliveryType', deliveryType: 'DELIVERY' },
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              node: {
+                id: '900333444',
+                tpnc: '900333444',
+                title: 'Partner Toaster',
+                price: { actual: 24.99 },
+                fulfilment: { __typename: 'ProductDeliveryType', deliveryType: 'DELIVERY' },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const products = extractProductsFromPayload(payload);
+    expect(products).toHaveLength(2);
+    expect(products[0]).toMatchObject({
+      id: '900111222',
+      isMarketplace: true,
+      price: 34.99,
+    });
+    expect(products[1]).toMatchObject({
+      id: '900333444',
+      isMarketplace: true,
+    });
+  });
 });

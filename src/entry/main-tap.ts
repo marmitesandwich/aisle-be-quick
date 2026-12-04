@@ -16,17 +16,46 @@ import { buildReplayedRequest } from '../tesco/replay';
 import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain';
 
 (() => {
-  const globalAny = window as unknown as Record<string, unknown>;
-  if (globalAny.__tescoFastShimTapInstalled) return;
-  globalAny.__tescoFastShimTapInstalled = true;
+  interface TapPersistentState {
+    rawFetch: typeof window.fetch;
+    opsByRole: Map<OpRole, CapturedOp>;
+    recentOps: CapturedOp[];
+    liveHeaders: Record<string, string>;
+    bufferedCaptures: TapCapturedPayload[];
+    fetchPatched: boolean;
+    onIntercept?: (
+      url: string,
+      method: string,
+      reqHeaders: Record<string, string>,
+      bodyText: string | undefined,
+      status: number,
+      jsonData: unknown
+    ) => void;
+    onMessage?: (e: MessageEvent) => void;
+    onCloseClick?: (e: MouseEvent) => void;
+  }
 
-  const rawFetch = window.fetch.bind(window);
-  const opsByRole = new Map<OpRole, CapturedOp>();
-  const recentOps: CapturedOp[] = [];
-  const liveHeaders: Record<string, string> = {};
-  const bufferedCaptures: TapCapturedPayload[] = [];
+  const globalAny = window as unknown as Record<string, unknown>;
+  let state = globalAny.__tescoFastShimTapState as TapPersistentState | undefined;
+  if (!state) {
+    state = {
+      rawFetch: window.fetch.bind(window),
+      opsByRole: new Map<OpRole, CapturedOp>(),
+      recentOps: [],
+      liveHeaders: {},
+      bufferedCaptures: [],
+      fetchPatched: false,
+    };
+    globalAny.__tescoFastShimTapState = state;
+  }
+
+  const rawFetch = state.rawFetch;
+  const opsByRole = state.opsByRole;
+  const recentOps = state.recentOps;
+  const liveHeaders = state.liveHeaders;
+  const bufferedCaptures = state.bufferedCaptures;
   let uiReady = false;
-  let opSeq = 0;
+  let opSeq = Date.now() % 10000;
 
   const HEADER_WHITELIST = new Set([
     'authorization',
@@ -290,137 +319,143 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
     }
   }
 
-  // 1. Wrap window.fetch non-invasively
-  window.fetch = async function patchedFetch(
-    input: RequestInfo | URL,
-    init?: RequestInit
-  ): Promise<Response> {
-    const response = await rawFetch(input, init);
+  state.onIntercept = processInterceptedJson;
 
-    try {
-      const url =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+  if (!state.fetchPatched) {
+    state.fetchPatched = true;
 
-      if (isTescoApiUrl(url)) {
-        const method =
-          init?.method ??
-          (typeof input === 'object' && !(input instanceof URL) ? input.method : 'GET') ??
-          'GET';
-        const reqHeaders = {
-          ...(typeof input === 'object' && !(input instanceof URL)
-            ? headersToRecord(input.headers)
-            : {}),
-          ...headersToRecord(init?.headers),
-        };
-        const bodyText = typeof init?.body === 'string' ? init.body : undefined;
-        const ct = response.headers.get('content-type') ?? '';
-        if (ct.includes('application/json') || url.includes('graphql')) {
-          const clone = response.clone();
-          void clone
-            .json()
-            .then((jsonData) => {
-              processInterceptedJson(
-                url,
-                method,
-                reqHeaders,
-                bodyText,
-                response.status,
-                jsonData
-              );
-            })
-            .catch(() => {});
-        }
-      }
-    } catch {
-      // Ignore inspection failures
-    }
+    // 1. Wrap window.fetch non-invasively (once per page)
+    window.fetch = async function patchedFetch(
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> {
+      const response = await rawFetch(input, init);
 
-    return response;
-  };
+      try {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
 
-  // 2. Wrap XMLHttpRequest non-invasively
-  const origOpen = XMLHttpRequest.prototype.open;
-  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-  const origSend = XMLHttpRequest.prototype.send;
-
-  interface XhrMeta {
-    method: string;
-    url: string;
-    headers: Record<string, string>;
-  }
-  const xhrMetaMap = new WeakMap<XMLHttpRequest, XhrMeta>();
-
-  XMLHttpRequest.prototype.open = function patchedOpen(
-    this: XMLHttpRequest,
-    method: string,
-    url: string | URL,
-    asyncFlag?: boolean,
-    username?: string | null,
-    password?: string | null
-  ) {
-    xhrMetaMap.set(this, {
-      method: method.toUpperCase(),
-      url: typeof url === 'string' ? url : url.toString(),
-      headers: {},
-    });
-    return origOpen.call(
-      this,
-      method,
-      url,
-      asyncFlag ?? true,
-      username ?? null,
-      password ?? null
-    );
-  };
-
-  XMLHttpRequest.prototype.setRequestHeader = function patchedSetHeader(
-    this: XMLHttpRequest,
-    name: string,
-    value: string
-  ) {
-    const meta = xhrMetaMap.get(this);
-    if (meta) {
-      meta.headers[name.toLowerCase()] = value;
-    }
-    return origSetHeader.call(this, name, value);
-  };
-
-  XMLHttpRequest.prototype.send = function patchedSend(
-    this: XMLHttpRequest,
-    body?: Document | XMLHttpRequestBodyInit | null
-  ) {
-    const meta = xhrMetaMap.get(this);
-    if (meta && isTescoApiUrl(meta.url)) {
-      const bodyText = typeof body === 'string' ? body : undefined;
-      this.addEventListener('load', () => {
-        try {
-          const ct = this.getResponseHeader('content-type') ?? '';
-          if (
-            (ct.includes('application/json') || meta.url.includes('graphql')) &&
-            typeof this.responseText === 'string' &&
-            (this.responseText.trim().startsWith('{') || this.responseText.trim().startsWith('['))
-          ) {
-            const parsed = JSON.parse(this.responseText);
-            processInterceptedJson(
-              meta.url,
-              meta.method,
-              meta.headers,
-              bodyText,
-              this.status,
-              parsed
-            );
+        if (isTescoApiUrl(url)) {
+          const method =
+            init?.method ??
+            (typeof input === 'object' && !(input instanceof URL) ? input.method : 'GET') ??
+            'GET';
+          const reqHeaders = {
+            ...(typeof input === 'object' && !(input instanceof URL)
+              ? headersToRecord(input.headers)
+              : {}),
+            ...headersToRecord(init?.headers),
+          };
+          const bodyText = typeof init?.body === 'string' ? init.body : undefined;
+          const ct = response.headers.get('content-type') ?? '';
+          if (ct.includes('application/json') || url.includes('graphql')) {
+            const clone = response.clone();
+            void clone
+              .json()
+              .then((jsonData) => {
+                state?.onIntercept?.(
+                  url,
+                  method,
+                  reqHeaders,
+                  bodyText,
+                  response.status,
+                  jsonData
+                );
+              })
+              .catch(() => {});
           }
-        } catch {
-          // ignore
         }
-      });
+      } catch {
+        // Ignore inspection failures
+      }
+
+      return response;
+    };
+
+    // 2. Wrap XMLHttpRequest non-invasively (once per page)
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    const origSend = XMLHttpRequest.prototype.send;
+
+    interface XhrMeta {
+      method: string;
+      url: string;
+      headers: Record<string, string>;
     }
-    return origSend.call(this, body);
-  };
+    const xhrMetaMap = new WeakMap<XMLHttpRequest, XhrMeta>();
+
+    XMLHttpRequest.prototype.open = function patchedOpen(
+      this: XMLHttpRequest,
+      method: string,
+      url: string | URL,
+      asyncFlag?: boolean,
+      username?: string | null,
+      password?: string | null
+    ) {
+      xhrMetaMap.set(this, {
+        method: method.toUpperCase(),
+        url: typeof url === 'string' ? url : url.toString(),
+        headers: {},
+      });
+      return origOpen.call(
+        this,
+        method,
+        url,
+        asyncFlag ?? true,
+        username ?? null,
+        password ?? null
+      );
+    };
+
+    XMLHttpRequest.prototype.setRequestHeader = function patchedSetHeader(
+      this: XMLHttpRequest,
+      name: string,
+      value: string
+    ) {
+      const meta = xhrMetaMap.get(this);
+      if (meta) {
+        meta.headers[name.toLowerCase()] = value;
+      }
+      return origSetHeader.call(this, name, value);
+    };
+
+    XMLHttpRequest.prototype.send = function patchedSend(
+      this: XMLHttpRequest,
+      body?: Document | XMLHttpRequestBodyInit | null
+    ) {
+      const meta = xhrMetaMap.get(this);
+      if (meta && isTescoApiUrl(meta.url)) {
+        const bodyText = typeof body === 'string' ? body : undefined;
+        this.addEventListener('load', () => {
+          try {
+            const ct = this.getResponseHeader('content-type') ?? '';
+            if (
+              (ct.includes('application/json') || meta.url.includes('graphql')) &&
+              typeof this.responseText === 'string' &&
+              (this.responseText.trim().startsWith('{') || this.responseText.trim().startsWith('['))
+            ) {
+              const parsed = JSON.parse(this.responseText);
+              state?.onIntercept?.(
+                meta.url,
+                meta.method,
+                meta.headers,
+                bodyText,
+                this.status,
+                parsed
+              );
+            }
+          } catch {
+            // ignore
+          }
+        });
+      }
+      return origSend.call(this, body);
+    };
+  }
 
   // 3. Same-origin replay & SSR HTML fallback helpers
   async function fetchHtmlAndExtract(
@@ -706,7 +741,10 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
     }
   }
 
-  window.addEventListener('message', (e: MessageEvent) => {
+  if (state.onMessage) {
+    window.removeEventListener('message', state.onMessage);
+  }
+  const messageHandler = (e: MessageEvent) => {
     if (e.source !== window || e.origin !== window.location.origin) return;
     const msg = e.data as BridgeMessageFromUi | undefined;
     if (!msg || msg.source !== BRIDGE_UI_SOURCE || msg.kind !== 'RPC_REQUEST') return;
@@ -732,27 +770,30 @@ import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain'
         };
         window.postMessage(resp, window.location.origin);
       });
-  });
+  };
+  state.onMessage = messageHandler;
+  window.addEventListener('message', messageHandler);
 
   // Dead-realm Close fallback: if the extension was unloaded/reloaded and an orphaned overlay
   // remains open whose isolated content script died, clicking Close removes the orphaned root.
-  window.addEventListener(
-    'click',
-    (e: MouseEvent) => {
-      const path = e.composedPath?.() ?? [];
-      const clickedClose = path.some(
-        (node) =>
-          node instanceof Element && node.getAttribute('data-tfs-close') === 'true'
-      );
-      if (!clickedClose) return;
+  if (state.onCloseClick) {
+    window.removeEventListener('click', state.onCloseClick, true);
+  }
+  const closeClickHandler = (e: MouseEvent) => {
+    const path = e.composedPath?.() ?? [];
+    const clickedClose = path.some(
+      (node) =>
+        node instanceof Element && node.getAttribute('data-tfs-close') === 'true'
+    );
+    if (!clickedClose) return;
 
-      setTimeout(() => {
-        const root = document.getElementById('tesco-fast-shim-root');
-        if (root?.shadowRoot?.querySelector('.tfs-overlay')) {
-          root.remove();
-        }
-      }, 120);
-    },
-    true
-  );
+    setTimeout(() => {
+      const root = document.getElementById('tesco-fast-shim-root');
+      if (root?.shadowRoot?.querySelector('.tfs-overlay')) {
+        root.remove();
+      }
+    }, 120);
+  };
+  state.onCloseClick = closeClickHandler;
+  window.addEventListener('click', closeClickHandler, true);
 })();

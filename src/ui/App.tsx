@@ -438,7 +438,12 @@ export function App({ initialToggleRegister }: AppProps) {
       const merged = new Map<string, Product>();
       for (const p of liveResults.products) merged.set(p.id, p);
       for (const p of products) {
-        if (!merged.has(p.id)) merged.set(p.id, p);
+        if (merged.has(p.id)) continue;
+        // Skip legacy pre-feature cached products lacking Marketplace metadata when hiding Marketplace
+        if (hideMarketplace && liveResults.products.length > 0 && p.isMarketplace === undefined) {
+          continue;
+        }
+        merged.set(p.id, p);
       }
       baseList = Array.from(merged.values());
     }
@@ -1337,6 +1342,13 @@ export function App({ initialToggleRegister }: AppProps) {
                   const next = !hideMarketplace;
                   setHideMarketplace(next);
                   void handleUpdateSettings({ hideMarketplace: next });
+                  if (
+                    next &&
+                    searchQuery.trim().length >= 2 &&
+                    products.some((p) => p.isMarketplace === undefined)
+                  ) {
+                    void handleRunLiveSearch(searchQuery);
+                  }
                 }}
                 title="Hide third-party Tesco Marketplace items (MPProduct)"
               >

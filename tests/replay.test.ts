@@ -213,6 +213,7 @@ describe('request replay', () => {
             page: 1,
             includeSearchExploratory: true,
             showPopularFilter: true,
+            showExpandedResults: true,
           },
           query: 'query Search { search { results { node { id } } } }',
         },
@@ -237,6 +238,7 @@ describe('request replay', () => {
       page: 2,
       includeSearchExploratory: false,
       showPopularFilter: false,
+      showExpandedResults: false,
     });
   });
 

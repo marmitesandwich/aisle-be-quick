@@ -173,8 +173,11 @@ function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?:
   const productType = str(node.productType)?.toLowerCase() ?? '';
 
   let sellerObj: AnyObj | null = isRecord(node.seller) ? node.seller : null;
-  if (!sellerObj && isRecord(node.sellers) && Array.isArray(node.sellers.results)) {
-    for (const res of node.sellers.results) {
+  const sellerResults =
+    isRecord(node.sellers) && Array.isArray(node.sellers.results) ? node.sellers.results : [];
+
+  if (!sellerObj && sellerResults.length > 0) {
+    for (const res of sellerResults) {
       if (isRecord(res) && isRecord(res.seller)) {
         sellerObj = res.seller;
         break;
@@ -186,11 +189,32 @@ function detectMarketplace(node: AnyObj): { isMarketplace: boolean; sellerName?:
     ? str(sellerObj.name ?? sellerObj.partnerName ?? sellerObj.businessName)
     : undefined;
   const hasSeller = Boolean(sellerObj && (str(sellerObj.id) || sellerName));
+  const hasSellersResults = sellerResults.length > 0;
+
+  const hasProductDelivery = (val: unknown): boolean => {
+    if (isRecord(val)) {
+      return (
+        str(val.__typename) === 'ProductDeliveryType' ||
+        Boolean(str(val.deliveryType))
+      );
+    }
+    if (Array.isArray(val)) {
+      return val.some((entry) => hasProductDelivery(entry));
+    }
+    return false;
+  };
+
+  const hasMpFulfilment =
+    hasProductDelivery(node.fulfilment) ||
+    hasProductDelivery(node.bestDelivery) ||
+    sellerResults.some((res) => isRecord(res) && hasProductDelivery(res.fulfilment));
 
   const isMarketplace =
     typename === 'MPProduct' ||
     productType.includes('marketplace') ||
-    hasSeller;
+    hasSeller ||
+    hasSellersResults ||
+    hasMpFulfilment;
 
   return { isMarketplace, sellerName };
 }
@@ -387,6 +411,8 @@ export function extractProductsFromPayload(
             ...existing,
             ...product,
             isSponsored: existing.isSponsored && product.isSponsored,
+            isMarketplace: Boolean(existing.isMarketplace || product.isMarketplace),
+            sellerName: product.sellerName ?? existing.sellerName,
             price: product.price ?? existing.price,
             clubcardPrice: product.clubcardPrice ?? existing.clubcardPrice,
             unitPrice: product.unitPrice ?? existing.unitPrice,
@@ -397,14 +423,17 @@ export function extractProductsFromPayload(
     }
 
     for (const key of Object.keys(obj)) {
-      // Skip giant query strings, metadata blobs, substitutions, exploratory, or the nested product we just merged with its wrapper
+      // Skip giant query strings, metadata blobs, substitutions, exploratory, or nested product/sellers/variations we already processed
       if (
         key === 'query' ||
         key === 'extensions' ||
         key === '__typename' ||
         key === 'substitutions' ||
         key === 'exploratory' ||
-        (extractedSelf && nestedProduct !== null && key === 'product')
+        (extractedSelf &&
+          (key === 'sellers' ||
+            key === 'variations' ||
+            (nestedProduct !== null && key === 'product')))
       ) {
         continue;
       }

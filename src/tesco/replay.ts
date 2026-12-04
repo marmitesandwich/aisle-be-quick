@@ -210,6 +210,9 @@ export function buildReplayedRequest(
           if ('showPopularFilter' in node.variables) {
             node.variables.showPopularFilter = false;
           }
+          if ('showExpandedResults' in node.variables) {
+            node.variables.showExpandedResults = false;
+          }
         }
 
         if (op.role === 'favourites' && isRecord(node.variables)) {
