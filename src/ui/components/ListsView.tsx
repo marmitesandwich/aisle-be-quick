@@ -34,7 +34,7 @@ interface ListsViewProps {
   onRemoveListItem: (listId: string, productId: string) => void;
   onAddAllToTrolley: (list: ShoppingList, mode: 'add' | 'ensure_min') => void;
   onChangeTrolleyQty: (product: Product | { id: string; title: string; price: number | null; clubcardPrice: number | null }, nextQty: number) => void;
-  onFindCheaper: (item: { title: string; brand?: string }) => void;
+  onFindCheaper: (item: { id?: string; title: string; brand?: string; aisle?: string }) => void;
 }
 
 export function ListsView({
@@ -574,7 +574,14 @@ export function ListsView({
                                         type="button"
                                         className="tfs-pill tfs-pill-drop"
                                         style={{ border: 'none', cursor: 'pointer', marginTop: '3px' }}
-                                        onClick={() => onFindCheaper({ title: p.title, brand: p.brand })}
+                                        onClick={() =>
+                                          onFindCheaper({
+                                            id: p.id,
+                                            title: p.title,
+                                            brand: p.brand,
+                                            aisle: p.aisle,
+                                          })
+                                        }
                                         title={`Not cheapest! Click to search cheaper options than "${p.title}"`}
                                       >
                                         💸 −{hint.savingsPct}% cheaper: {hint.alternative.title}
@@ -646,7 +653,12 @@ export function ListsView({
                                     onFindCheaper(
                                       isFlexible
                                         ? { title: item.genericQuery! }
-                                        : { title: p?.title ?? item.fallbackTitle, brand: p?.brand }
+                                        : {
+                                            id: p?.id ?? item.productId,
+                                            title: p?.title ?? item.fallbackTitle,
+                                            brand: p?.brand,
+                                            aisle: p?.aisle,
+                                          }
                                     )
                                   }
                                 >

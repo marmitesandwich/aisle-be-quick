@@ -21,7 +21,7 @@ interface TrolleySidebarProps {
   onSnoozeForgotten: (productId: string) => void;
   onSwapAlternative: (alt: CheaperAlternative) => void;
   onSnoozeSwap: (trolleyItemId: string) => void;
-  onFindCheaper: (item: { title: string; brand?: string }) => void;
+  onFindCheaper: (item: { id?: string; title: string; brand?: string; aisle?: string }) => void;
   onCheckLiveDeals: () => void;
   onRefreshTrolley: () => void;
   onSaveAsList: () => void;
@@ -341,7 +341,7 @@ export function TrolleySidebar({
                       type="button"
                       className="tfs-btn"
                       style={{ marginLeft: '5px', padding: '0 5px', fontSize: '10.5px' }}
-                      onClick={() => onFindCheaper({ title: item.title })}
+                      onClick={() => onFindCheaper({ id: item.productId, title: item.title })}
                       title="Find cheaper / competing options for this item on live Tesco"
                     >
                       🔍

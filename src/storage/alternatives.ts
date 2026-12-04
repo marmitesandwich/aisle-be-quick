@@ -80,6 +80,36 @@ const BRAND_AND_STOP_WORDS = new Set([
   'pampers',
 ]);
 
+const RANGE_AND_MARKETING_WORDS = new Set([
+  'gold',
+  'silver',
+  'reserve',
+  'signature',
+  'classic',
+  'original',
+  'premium',
+  'luxury',
+  'best',
+  'selection',
+  'collection',
+  'deluxe',
+  'special',
+  'authentic',
+  'artisan',
+  'heritage',
+  'farmhouse',
+  'style',
+  'essentials',
+  'basics',
+  'choice',
+  'range',
+  'finest',
+  'extra',
+  'super',
+  'traditional',
+  'vintage',
+]);
+
 function roundMoney(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -194,8 +224,75 @@ export function extractCoreTokens(title: string, brand?: string): string[] {
   return out;
 }
 
-export function deriveGenericQuery(title: string, brand?: string): string {
-  return extractCoreTokens(title, brand).slice(0, 4).join(' ');
+export function deriveGenericQuery(
+  title: string,
+  brand?: string,
+  catalog?: Product[],
+  aisle?: string
+): string {
+  let effectiveTitle = title;
+  const prepMatch = title.match(/^(.+?)\s+(?:in|with)\s+.+$/i);
+  if (prepMatch && extractCoreTokens(prepMatch[1], brand).length >= 2) {
+    effectiveTitle = prepMatch[1];
+  }
+
+  let tokens = extractCoreTokens(effectiveTitle, brand);
+  const withoutMarketing = tokens.filter((t) => !RANGE_AND_MARKETING_WORDS.has(t));
+  if (withoutMarketing.length >= 2) {
+    tokens = withoutMarketing;
+  }
+
+  if (catalog && catalog.length > 0 && tokens.length >= 3) {
+    const sameAislePool = aisle
+      ? catalog.filter((p) => p.aisle === aisle)
+      : [];
+    const pool = sameAislePool.length >= 2 ? sameAislePool : catalog;
+    const poolTitles = pool.map((p) => p.title.toLowerCase());
+    const countMatches = (tok: string) => {
+      let count = 0;
+      for (const t of poolTitles) {
+        if (t.includes(tok)) count += 1;
+      }
+      return count;
+    };
+
+    while (tokens.length > 2) {
+      const firstCount = countMatches(tokens[0]);
+      const restAllCommon = tokens.slice(1).every((t) => countMatches(t) >= 2);
+      if (firstCount <= 1 && restAllCommon) {
+        tokens = tokens.slice(1);
+      } else {
+        break;
+      }
+    }
+  }
+
+  return tokens.slice(-3).join(' ');
+}
+
+export function buildBroadenedQueries(
+  title: string,
+  brand?: string,
+  catalog?: Product[],
+  aisle?: string
+): string[] {
+  const initial = deriveGenericQuery(title, brand, catalog, aisle).trim();
+  if (!initial) return [];
+  const words = initial.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (q: string) => {
+    const trimmed = q.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  };
+  add(initial);
+  for (let start = 1; start <= Math.max(0, words.length - 2); start += 1) {
+    add(words.slice(start).join(' '));
+  }
+  return out;
 }
 
 export function matchesGenericQuery(

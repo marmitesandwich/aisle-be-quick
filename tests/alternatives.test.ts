@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildBroadenedQueries,
   computeEffectiveUnitPrice,
   deriveGenericQuery,
   extractCoreTokens,
@@ -225,5 +226,66 @@ describe('alternatives & flexible matching engine', () => {
     expect(map.get('c1')?.alternative.id).toBe('c2');
     expect(map.get('c1')?.savingsPct).toBe(49);
     expect(map.get('c2')).toBeUndefined();
+  });
+
+  it('strips unknown brands, marketing words, and sauces to broaden queries like Goosnargh Gold Double Gloucester', () => {
+    expect(deriveGenericQuery('Goosnargh Gold Double Gloucester 200g', 'Goosnargh Gold')).toBe(
+      'double gloucester'
+    );
+
+    const cheeseCatalog: Product[] = [
+      {
+        id: 'gg1',
+        title: 'Goosnargh Gold Double Gloucester 200g',
+        aisle: 'Cheese',
+        price: 3.0,
+        clubcardPrice: null,
+        unitPrice: 15.0,
+        unitOfMeasure: 'kg',
+        isSponsored: false,
+        available: true,
+        lastSeenAt: 1,
+      },
+      {
+        id: 'tdg1',
+        title: 'Tesco Double Gloucester Cheese 250g',
+        aisle: 'Cheese',
+        price: 2.5,
+        clubcardPrice: null,
+        unitPrice: 10.0,
+        unitOfMeasure: 'kg',
+        isSponsored: false,
+        available: true,
+        lastSeenAt: 1,
+      },
+      {
+        id: 'wdg1',
+        title: 'Waitrose Style Double Gloucester 220g',
+        aisle: 'Cheese',
+        price: 2.4,
+        clubcardPrice: null,
+        unitPrice: 10.9,
+        unitOfMeasure: 'kg',
+        isSponsored: false,
+        available: true,
+        lastSeenAt: 1,
+      },
+    ];
+
+    expect(
+      deriveGenericQuery('Goosnargh Gold Double Gloucester 200g', undefined, cheeseCatalog, 'Cheese')
+    ).toBe('double gloucester');
+
+    expect(buildBroadenedQueries('Goosnargh Gold Double Gloucester 200g')).toEqual([
+      'goosnargh double gloucester',
+      'double gloucester',
+    ]);
+
+    expect(deriveGenericQuery('Heinz Baked Beans in Tomato Sauce 415g', 'Heinz')).toBe(
+      'baked beans'
+    );
+    expect(deriveGenericQuery('Tesco British Semi Skimmed Milk 2.272L', 'Tesco')).toBe(
+      'semi skimmed milk'
+    );
   });
 });

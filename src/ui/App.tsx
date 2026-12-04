@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
+  buildBroadenedQueries,
   deriveGenericQuery,
   findBestProductForGenericQuery,
   findCheaperAlternativesForTrolley,
@@ -536,7 +537,7 @@ export function App({ initialToggleRegister }: AppProps) {
   // Actions
   const handleRunLiveSearch = async (
     queryOverride?: string,
-    opts?: { silent?: boolean; manageStatus?: boolean }
+    opts?: { silent?: boolean; manageStatus?: boolean; onFound?: (found: Product[]) => void }
   ): Promise<number | null> => {
     const q = (queryOverride ?? searchQuery).trim();
     if (!q || !bridgeRef.current || !dbRef.current) return null;
@@ -555,6 +556,7 @@ export function App({ initialToggleRegister }: AppProps) {
 
       if (seq !== searchSeqRef.current) return null;
       const found = res.products ?? [];
+      opts?.onFound?.(found);
       setLiveResults({ key, products: found });
       updateCacheMeta((prev) => recordQueryTimestamp(prev, q));
       if (found.length > 0) {
@@ -1049,7 +1051,7 @@ export function App({ initialToggleRegister }: AppProps) {
     const seen = new Set<string>();
     for (const item of activeTrolleyItems) {
       const prod = productsById.get(item.productId);
-      const q = deriveGenericQuery(item.title, prod?.brand);
+      const q = deriveGenericQuery(item.title, prod?.brand, products, prod?.aisle);
       if (q.length >= 3 && !seen.has(q)) {
         seen.add(q);
         queries.push(q);
@@ -1181,15 +1183,83 @@ export function App({ initialToggleRegister }: AppProps) {
     showToast(isCurrentlyFlexible ? 'Pinned item to specific brand.' : `Made flexible ("${nextItem.genericQuery}").`);
   };
 
-  const handleFindCheaper = (item: { title: string; brand?: string }) => {
-    const q = deriveGenericQuery(item.title, item.brand) || item.title.trim();
-    if (!q) return;
+  const handleFindCheaper = async (item: {
+    id?: string;
+    productId?: string;
+    title: string;
+    brand?: string;
+    aisle?: string;
+  }) => {
+    const cached = productsById.get(item.id ?? item.productId ?? '');
+    const brand = item.brand ?? cached?.brand;
+    const aisle = item.aisle ?? cached?.aisle;
+    const derived = buildBroadenedQueries(item.title, brand, products, aisle);
+    const fallback = item.title.trim();
+    const queries = derived.length > 0 ? derived : fallback ? [fallback] : [];
+    if (queries.length === 0) return;
+
     setActiveTab('search');
     setSearchMode('auto');
     setSortMode('unit_price_asc');
-    setSearchQuery(q);
     setSelectedIndex(0);
-    void handleRunLiveSearch(q);
+
+    let bestQuery = queries[0];
+    let bestCount = 0;
+
+    setRefreshStatus(`Finding competing options for "${queries[0]}"…`);
+    try {
+      for (let i = 0; i < queries.length; i += 1) {
+        const q = queries[i];
+        setSearchQuery(q);
+        setRefreshStatus(
+          i === 0
+            ? `Searching live Tesco for "${q}"…`
+            : `Only ${bestCount} match${bestCount === 1 ? '' : 'es'} — broadening search to "${q}"…`
+        );
+
+        let eligibleCount = 0;
+        const total = await handleRunLiveSearch(q, {
+          silent: true,
+          manageStatus: false,
+          onFound: (found) => {
+            eligibleCount = hideMarketplace
+              ? found.filter((p) => !isMarketplaceProduct(p)).length
+              : found.length;
+          },
+        });
+
+        if (total === null) {
+          // Superseded by a newer search or bridge unavailable
+          break;
+        }
+
+        if (eligibleCount > bestCount) {
+          bestCount = eligibleCount;
+          bestQuery = q;
+        }
+
+        if (eligibleCount >= 3) {
+          bestQuery = q;
+          bestCount = eligibleCount;
+          break;
+        }
+
+        if (i === queries.length - 1 && eligibleCount === 0 && bestCount > 0 && bestQuery !== q) {
+          setSearchQuery(bestQuery);
+          await handleRunLiveSearch(bestQuery, { silent: true, manageStatus: false });
+        }
+      }
+
+      if (bestCount > 0) {
+        showToast(
+          `Found ${bestCount} option${bestCount === 1 ? '' : 's'} for "${bestQuery}" (sorted by unit price).`
+        );
+      } else {
+        showToast(`No live alternatives found for "${bestQuery}".`);
+      }
+    } finally {
+      setRefreshStatus(null);
+    }
   };
 
   const handleCheckoutClick = () => {
