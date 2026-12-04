@@ -1,14 +1,21 @@
 # Aisle Be Quick (Firefox MV3 Extension)
 
-A lightweight, Shadow DOM-isolated shopping overlay for `www.tesco.com` that runs inside your existing authenticated Tesco browser session.
+A fast, Shadow DOM-isolated grocery shopping overlay for `www.tesco.com` that runs inside your authenticated Tesco browser session.
+
+> **Disclaimer:** Aisle Be Quick is an independent, unofficial extension and is not affiliated with, endorsed by, or sponsored by Tesco PLC.
 
 ## Features
-- **Fast Search & Dense View**: Instant local filtering with automatic Stale-While-Revalidate (SWR) live Tesco search, unit-price sorting (`£/kg`, `p/100ml`, etc.), **Hide Sponsored** and **Hide Marketplace** toggles, Clubcard deal filtering, and compact Table / Grid views.
-- **Instant Cached Favourites / Usuals**: Local IndexedDB cache with zero-latency multi-token filtering and automatic background refresh (`GetFavourites` + purchase dates).
-- **Managed Shopping Lists & Auto-Usuals**: Recurring checklists with completion progress, aisle grouping, inline quick-add search, plain-text list import, Tesco custom list import, and 1-click **Auto-Build Usuals** from your favourites and purchase history.
-- **Quick Trolley Sidebar & "Did You Forget?" Prompts**: Persistent trolley drawer with exact Clubcard savings, overdue/missing item suggestions in the sidebar and before Checkout, and native handoff for **Book Slot** and **Checkout**.
-- **Price History, Notes & Hide Unwanted**: Automatic price change tracking with SVG sparklines, personal per-item notes, and persistent item hiding.
-- **Live Network Tap & Calibration Inspector**: Learns Tesco's internal `xapi.tesco.com` GraphQL endpoints automatically as you browse, with 1-click Trolley Calibration, hot re-injection on extension reload, and redacted diagnostics export.
+- **Fast Search & Dense View**: Instant local filtering with automatic Stale-While-Revalidate (SWR) live Tesco search, unit-price sorting (`£/kg`, `p/100ml`, etc.), Clubcard deal filtering, **Hide Sponsored** and sticky **Hide Marketplace** toggles, and compact Table / Grid views.
+- **Switch & Save & Find Cheaper**: Flags non-cheapest items (`💸 Cheaper alt`) across Search, Lists, and Quick Trolley using per-unit and Clubcard pricing; includes 1-click **🔍 Cheaper** search (with automatic brand-stripping and query broadening), **🔍 Check Live Deals** scans, and pre-checkout swap prompts.
+- **Instant Cached Favourites / Usuals**: Local IndexedDB cache with multi-token filtering and automatic background sync (`GetFavourites` + purchase dates).
+- **Managed Shopping Lists, Flexible Items & Auto-Usuals**: Recurring checklists with completion progress, aisle grouping, **Flexible (Brand-Agnostic)** list items that auto-pick the cheapest match each week, inline quick-add search, plain-text list import, Tesco custom list import, and 1-click **Auto-Build Usuals**.
+- **Quick Trolley Sidebar & "Did You Forget?" Prompts**: Compact item thumbnails, exact Clubcard savings, overdue/missing suggestions in the sidebar and before Checkout, and native handoff for **Book Slot** and **Checkout**.
+- **Price History, Notes & Hide Unwanted**: Price change tracking with SVG sparklines, personal per-item notes, and persistent item hiding.
+- **Live Network Tap & Calibration Inspector**: Learns `xapi.tesco.com` GraphQL endpoints as you browse, with 1-click Trolley Calibration, hot re-injection on extension reload, JSON backup export/import, and redacted diagnostics export.
+
+## Privacy
+- All product caches, price history, notes, lists, and calibration metadata are stored locally in your browser's IndexedDB (`www.tesco.com` origin).
+- Requests only talk directly to `www.tesco.com` and `xapi.tesco.com` using your active logged-in browser session. There are no external servers, telemetry, or analytics.
 
 ## Build & Load in Firefox
 
@@ -47,3 +54,7 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
