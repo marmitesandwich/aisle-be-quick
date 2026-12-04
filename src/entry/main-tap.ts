@@ -1,1 +1,509 @@
-export {};
+import {
+  BRIDGE_MAIN_SOURCE,
+  BRIDGE_UI_SOURCE,
+  type BridgeMessageFromMain,
+  type BridgeMessageFromUi,
+  type TapCapturedPayload,
+} from '../tesco/bridge';
+import {
+  classifyOperation,
+  extractFromHtmlDocument,
+  extractProductsFromPayload,
+  extractTrolleyFromPayload,
+} from '../tesco/normalizer';
+import { buildReplayedRequest } from '../tesco/replay';
+import type { CapturedOp, OpRole, Product, TrolleyState } from '../types/domain';
+
+(() => {
+  const globalAny = window as unknown as Record<string, unknown>;
+  if (globalAny.__tescoFastShimTapInstalled) return;
+  globalAny.__tescoFastShimTapInstalled = true;
+
+  const rawFetch = window.fetch.bind(window);
+  const opsByRole = new Map<OpRole, CapturedOp>();
+  const recentOps: CapturedOp[] = [];
+  const liveHeaders: Record<string, string> = {};
+  const bufferedCaptures: TapCapturedPayload[] = [];
+  let uiReady = false;
+  let opSeq = 0;
+
+  const HEADER_WHITELIST = new Set([
+    'x-csrf-token',
+    'csrf-token',
+    'x-apikey',
+    'x-api-key',
+    'apollographql-client-name',
+    'apollographql-client-version',
+    'x-requested-with',
+    'accept',
+    'content-type',
+    'language',
+    'region',
+  ]);
+
+  function recordHeaders(headers: Record<string, string>) {
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      if (HEADER_WHITELIST.has(lower) || lower.startsWith('x-tesco-')) {
+        liveHeaders[lower] = v;
+      }
+    }
+  }
+
+  function headersToRecord(initHeaders?: HeadersInit): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!initHeaders) return out;
+    try {
+      const h = new Headers(initHeaders);
+      h.forEach((value, key) => {
+        out[key.toLowerCase()] = value;
+      });
+    } catch {
+      // ignore invalid headers
+    }
+    return out;
+  }
+
+  function isTescoApiUrl(url: string): boolean {
+    try {
+      const parsed = new URL(url, window.location.origin);
+      return (
+        parsed.hostname === 'www.tesco.com' ||
+        parsed.hostname === 'xapi.tesco.com' ||
+        parsed.hostname.endsWith('.tesco.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function emitCapture(payload: TapCapturedPayload) {
+    if (!uiReady) {
+      if (bufferedCaptures.length < 40) {
+        bufferedCaptures.push(payload);
+      }
+      return;
+    }
+    const msg: BridgeMessageFromMain = {
+      source: BRIDGE_MAIN_SOURCE,
+      kind: 'TAP_CAPTURED',
+      payload,
+    };
+    window.postMessage(msg, window.location.origin);
+  }
+
+  function processInterceptedJson(
+    url: string,
+    method: string,
+    reqHeaders: Record<string, string>,
+    bodyText: string | undefined,
+    status: number,
+    jsonData: unknown
+  ) {
+    try {
+      recordHeaders(reqHeaders);
+      const { role, operationName } = classifyOperation(url, method, bodyText, jsonData);
+      const isFavourites = role === 'favourites' || /\/(favorites|favourites|buy-lists)/i.test(window.location.pathname);
+      const products = extractProductsFromPayload(jsonData, {
+        isFavourites: role === 'favourites',
+        source: operationName ?? 'tap',
+      });
+      const trolley = extractTrolleyFromPayload(jsonData);
+
+      const shouldStore =
+        role !== 'unknown' || products.length > 0 || trolley !== null;
+      if (!shouldStore) return;
+
+      let snippet = '';
+      try {
+        snippet = JSON.stringify(jsonData).slice(0, 800);
+      } catch {
+        snippet = '';
+      }
+
+      const op: CapturedOp = {
+        id: `op-${Date.now()}-${++opSeq}`,
+        role,
+        operationName,
+        url,
+        method: method.toUpperCase(),
+        headers: reqHeaders,
+        bodyText,
+        status,
+        capturedAt: Date.now(),
+        productCount: products.length,
+        trolleyCount: trolley?.totalCount ?? 0,
+        sampleResponseSnippet: snippet,
+      };
+
+      if (role !== 'unknown') {
+        opsByRole.set(role, op);
+      }
+      recentOps.unshift(op);
+      if (recentOps.length > 35) recentOps.length = 35;
+
+      emitCapture({
+        op,
+        products,
+        trolley,
+        isFavourites: isFavourites && role === 'favourites',
+      });
+    } catch {
+      // Never throw into Tesco's runtime
+    }
+  }
+
+  // 1. Wrap window.fetch non-invasively
+  window.fetch = async function patchedFetch(
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> {
+    const response = await rawFetch(input, init);
+
+    try {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (isTescoApiUrl(url)) {
+        const method =
+          init?.method ??
+          (typeof input === 'object' && !(input instanceof URL) ? input.method : 'GET') ??
+          'GET';
+        const reqHeaders = {
+          ...(typeof input === 'object' && !(input instanceof URL)
+            ? headersToRecord(input.headers)
+            : {}),
+          ...headersToRecord(init?.headers),
+        };
+        const bodyText = typeof init?.body === 'string' ? init.body : undefined;
+        const ct = response.headers.get('content-type') ?? '';
+        if (ct.includes('application/json') || url.includes('graphql')) {
+          const clone = response.clone();
+          void clone
+            .json()
+            .then((jsonData) => {
+              processInterceptedJson(
+                url,
+                method,
+                reqHeaders,
+                bodyText,
+                response.status,
+                jsonData
+              );
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore inspection failures
+    }
+
+    return response;
+  };
+
+  // 2. Wrap XMLHttpRequest non-invasively
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const origSend = XMLHttpRequest.prototype.send;
+
+  interface XhrMeta {
+    method: string;
+    url: string;
+    headers: Record<string, string>;
+  }
+  const xhrMetaMap = new WeakMap<XMLHttpRequest, XhrMeta>();
+
+  XMLHttpRequest.prototype.open = function patchedOpen(
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    asyncFlag?: boolean,
+    username?: string | null,
+    password?: string | null
+  ) {
+    xhrMetaMap.set(this, {
+      method: method.toUpperCase(),
+      url: typeof url === 'string' ? url : url.toString(),
+      headers: {},
+    });
+    return origOpen.call(
+      this,
+      method,
+      url,
+      asyncFlag ?? true,
+      username ?? null,
+      password ?? null
+    );
+  };
+
+  XMLHttpRequest.prototype.setRequestHeader = function patchedSetHeader(
+    this: XMLHttpRequest,
+    name: string,
+    value: string
+  ) {
+    const meta = xhrMetaMap.get(this);
+    if (meta) {
+      meta.headers[name.toLowerCase()] = value;
+    }
+    return origSetHeader.call(this, name, value);
+  };
+
+  XMLHttpRequest.prototype.send = function patchedSend(
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null
+  ) {
+    const meta = xhrMetaMap.get(this);
+    if (meta && isTescoApiUrl(meta.url)) {
+      const bodyText = typeof body === 'string' ? body : undefined;
+      this.addEventListener('load', () => {
+        try {
+          const ct = this.getResponseHeader('content-type') ?? '';
+          if (
+            (ct.includes('application/json') || meta.url.includes('graphql')) &&
+            typeof this.responseText === 'string' &&
+            (this.responseText.trim().startsWith('{') || this.responseText.trim().startsWith('['))
+          ) {
+            const parsed = JSON.parse(this.responseText);
+            processInterceptedJson(
+              meta.url,
+              meta.method,
+              meta.headers,
+              bodyText,
+              this.status,
+              parsed
+            );
+          }
+        } catch {
+          // ignore
+        }
+      });
+    }
+    return origSend.call(this, body);
+  };
+
+  // 3. Same-origin replay & SSR HTML fallback helpers
+  async function fetchHtmlAndExtract(
+    path: string,
+    opts?: { isFavourites?: boolean; source?: string }
+  ): Promise<{ products: Product[]; trolley: TrolleyState | null }> {
+    const url = new URL(path, window.location.origin).toString();
+    const res = await rawFetch(url, {
+      credentials: 'include',
+      headers: {
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${path}`);
+    }
+    const html = await res.text();
+    return extractFromHtmlDocument(html, opts);
+  }
+
+  async function executeReplayedOp(op: CapturedOp, overrides: Parameters<typeof buildReplayedRequest>[1]) {
+    const built = buildReplayedRequest(op, overrides, liveHeaders);
+    if (!built) throw new Error('Could not build replayed request');
+
+    const res = await rawFetch(built.url, {
+      method: built.method,
+      credentials: 'include',
+      headers: built.headers,
+      body: built.method !== 'GET' && built.method !== 'HEAD' ? built.body : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`Replay HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async function handleRpc(msg: BridgeMessageFromUi): Promise<unknown> {
+    const payload = (msg.payload ?? {}) as Record<string, unknown>;
+
+    switch (msg.action) {
+      case 'PING': {
+        uiReady = true;
+        const flushed = bufferedCaptures.splice(0, bufferedCaptures.length);
+        for (const item of flushed) {
+          emitCapture(item);
+        }
+        return { ok: true, capturedCount: recentOps.length };
+      }
+
+      case 'SET_SAVED_OPS': {
+        const saved = Array.isArray(payload.ops) ? (payload.ops as CapturedOp[]) : [];
+        for (const op of saved) {
+          if (op.role && op.role !== 'unknown' && !opsByRole.has(op.role)) {
+            opsByRole.set(op.role, op);
+          }
+          if (op.headers) {
+            recordHeaders(op.headers);
+          }
+        }
+        return { seeded: opsByRole.size };
+      }
+
+      case 'GET_TAP_STATE': {
+        return {
+          roles: Array.from(opsByRole.keys()),
+          recentOps,
+        };
+      }
+
+      case 'REPLAY_SEARCH': {
+        const query = String(payload.query ?? '').trim();
+        const page = typeof payload.page === 'number' ? payload.page : 1;
+        const count = typeof payload.count === 'number' ? payload.count : 48;
+        if (!query) return { products: [], source: 'empty' };
+
+        const searchOp = opsByRole.get('search');
+        if (searchOp) {
+          try {
+            const json = await executeReplayedOp(searchOp, { query, page, count });
+            const products = extractProductsFromPayload(json, { source: 'live-graphql' });
+            if (products.length > 0) {
+              return { products, source: 'live-graphql' };
+            }
+          } catch {
+            // Fall through to HTML SSR search
+          }
+        }
+
+        const htmlRes = await fetchHtmlAndExtract(
+          `/groceries/en-GB/search?query=${encodeURIComponent(query)}&page=${page}&count=${count}`,
+          { source: 'live-html' }
+        );
+        return {
+          products: htmlRes.products,
+          trolley: htmlRes.trolley,
+          source: 'live-html',
+        };
+      }
+
+      case 'FETCH_HTML_SEARCH': {
+        const query = String(payload.query ?? '').trim();
+        const page = typeof payload.page === 'number' ? payload.page : 1;
+        const htmlRes = await fetchHtmlAndExtract(
+          `/groceries/en-GB/search?query=${encodeURIComponent(query)}&page=${page}`,
+          { source: 'live-html' }
+        );
+        return {
+          products: htmlRes.products,
+          trolley: htmlRes.trolley,
+          source: 'live-html',
+        };
+      }
+
+      case 'SYNC_FAVOURITES': {
+        const favOp = opsByRole.get('favourites');
+        if (favOp) {
+          try {
+            const json = await executeReplayedOp(favOp, { page: 1, count: 100 });
+            const products = extractProductsFromPayload(json, {
+              isFavourites: true,
+              source: 'favourites-graphql',
+            });
+            if (products.length > 0) {
+              return { products, source: 'favourites-graphql' };
+            }
+          } catch {
+            // Fallback to HTML
+          }
+        }
+
+        for (const path of ['/groceries/en-GB/favorites', '/groceries/en-GB/buy-lists']) {
+          try {
+            const res = await fetchHtmlAndExtract(path, {
+              isFavourites: true,
+              source: 'favourites-html',
+            });
+            if (res.products.length > 0) {
+              return { products: res.products, trolley: res.trolley, source: path };
+            }
+          } catch {
+            // try next path
+          }
+        }
+        return { products: [], source: 'none' };
+      }
+
+      case 'GET_TROLLEY': {
+        const getOp = opsByRole.get('basket_get');
+        if (getOp) {
+          try {
+            const json = await executeReplayedOp(getOp, {});
+            const trolley = extractTrolleyFromPayload(json);
+            if (trolley) return { trolley, source: 'graphql' };
+          } catch {
+            // fallback to HTML
+          }
+        }
+        const htmlRes = await fetchHtmlAndExtract('/groceries/en-GB/trolley', {
+          source: 'trolley-html',
+        });
+        return { trolley: htmlRes.trolley, products: htmlRes.products, source: 'html' };
+      }
+
+      case 'MUTATE_TROLLEY': {
+        const mutateOp = opsByRole.get('basket_mutate');
+        if (!mutateOp) {
+          return {
+            ok: false,
+            needsCalibration: true,
+            error: 'No trolley mutation endpoint captured yet.',
+          };
+        }
+
+        const productId = String(payload.productId ?? '');
+        const tpnc = typeof payload.tpnc === 'string' ? payload.tpnc : productId;
+        const tpnb = typeof payload.tpnb === 'string' ? payload.tpnb : undefined;
+        const quantity = Number(payload.quantity ?? 0);
+        const oldQuantity = Number(payload.oldQuantity ?? 0);
+
+        const json = await executeReplayedOp(mutateOp, {
+          productId,
+          tpnc,
+          tpnb,
+          quantity,
+          oldQuantity,
+        });
+        const trolley = extractTrolleyFromPayload(json);
+        return { ok: true, trolley };
+      }
+
+      default:
+        throw new Error(`Unknown RPC action: ${String(msg.action)}`);
+    }
+  }
+
+  window.addEventListener('message', (e: MessageEvent) => {
+    if (e.source !== window || e.origin !== window.location.origin) return;
+    const msg = e.data as BridgeMessageFromUi | undefined;
+    if (!msg || msg.source !== BRIDGE_UI_SOURCE || msg.kind !== 'RPC_REQUEST') return;
+
+    void handleRpc(msg)
+      .then((data) => {
+        const resp: BridgeMessageFromMain = {
+          source: BRIDGE_MAIN_SOURCE,
+          kind: 'RPC_RESPONSE',
+          requestId: msg.requestId,
+          ok: true,
+          data,
+        };
+        window.postMessage(resp, window.location.origin);
+      })
+      .catch((err: unknown) => {
+        const resp: BridgeMessageFromMain = {
+          source: BRIDGE_MAIN_SOURCE,
+          kind: 'RPC_RESPONSE',
+          requestId: msg.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        window.postMessage(resp, window.location.origin);
+      });
+  });
+})();
